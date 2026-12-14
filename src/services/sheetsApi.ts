@@ -235,7 +235,7 @@ export async function callAppsScript<T extends { ok?: boolean; error?: string }>
   }
 
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 15000);
+  const timeout = window.setTimeout(() => controller.abort(), 20000);
 
   try {
     const response = await fetch(scriptUrl, {
@@ -248,15 +248,30 @@ export async function callAppsScript<T extends { ok?: boolean; error?: string }>
       signal: controller.signal,
     });
 
-    if (!response.ok) {
-      throw new Error(`Falha de comunicação (${response.status}).`);
+    const text = await response.text();
+    let data: T;
+    try {
+      data = JSON.parse(text) as T;
+    } catch {
+      if (text.includes('accounts.google.com') || text.includes('ServiceLogin')) {
+        throw new Error(
+          'Permissão negada no Apps Script: altere "Quem pode acessar" para "Qualquer pessoa".'
+        );
+      }
+      throw new Error(
+        `Resposta inválida do Google Apps Script (HTTP ${response.status}). Verifique a implantação.`
+      );
     }
 
-    const data = (await response.json()) as T;
     if (data && data.ok === false) {
       throw new Error(data.error || 'Erro retornado pela planilha.');
     }
     return data;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Tempo esgotado (20s) ao conectar com a planilha.');
+    }
+    throw err;
   } finally {
     window.clearTimeout(timeout);
   }
