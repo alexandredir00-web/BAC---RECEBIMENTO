@@ -1,20 +1,12 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
-
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Smartphone,
-  Laptop,
-  UserCheck,
-  Shield,
-  ArrowLeftRight,
-  KeyRound,
-  FileSpreadsheet,
+  CloudOff,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  WifiOff,
 } from 'lucide-react';
 import {
-  AppView,
   ClosedDayInfo,
   NewRouteEntryPayload,
   RouteClientItem,
@@ -22,17 +14,6 @@ import {
   UserProfileRole,
 } from './types';
 import {
-  DEFAULT_CONSULTORA_NAME,
-  getDateLockStatus,
-  getTodayISO,
-  loadSavedConsultora,
-  loadSavedProfileRole,
-  normalizeName,
-  saveConsultoraName,
-  saveProfileRole,
-} from './utils/storage';
-import {
-  PendingOperation,
   callAppsScript,
   claimOrVerifyLocalOnlyPin,
   getLocalOnlyPinClaimed,
@@ -41,7 +22,7 @@ import {
   loadCachedSnapshot,
   loadLocalModeEnabled,
   loadPendingOps,
-  pingAppsScript,
+  PendingOperation,
   saveAppsScriptUrl,
   saveCachedSnapshot,
   savePendingOps,
@@ -49,72 +30,140 @@ import {
   syncWithAppsScript,
   updateLocalOnlyPin,
 } from './services/sheetsApi';
+import { SheetsSetupCard } from './components/SheetsSetupCard';
 import { ConsultoraView } from './components/ConsultoraView';
 import { GestorView } from './components/GestorView';
-import { A4ReportSheet } from './components/A4ReportSheet';
-import { PWAInstallButton } from './components/PWAInstallButton';
-import { OfflineIndicator } from './components/OfflineIndicator';
-import { SheetsSetupCard } from './components/SheetsSetupCard';
 
-export default function App() {
+const JOSE_LOCK_STORAGE_KEY = 'idnari_jmf_jose_only_mode_v1';
+const MANAGEMENT_TOKEN_KEY = 'idnari_jmf_mgmt_token_v1';
+const MANAGEMENT_EXPIRES_KEY = 'idnari_jmf_mgmt_expires_v1';
+
+function detectJoseOnlyMode(): boolean {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const appParam = (params.get('app') || '').toLowerCase();
+    if (appParam === 'jose' || appParam === 'consultora') {
+      localStorage.setItem(JOSE_LOCK_STORAGE_KEY, 'true');
+      return true;
+    }
+    if (appParam === 'gestao' || appParam === 'admin') {
+      localStorage.removeItem(JOSE_LOCK_STORAGE_KEY);
+      return false;
+    }
+    return localStorage.getItem(JOSE_LOCK_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function getTodayISO(): string {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
+}
+
+function generateEntryId(): string {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return `ent-${crypto.randomUUID()}`;
+  }
+  return `ent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function generateOpId(): string {
+  return `op-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function loadStoredManagementToken(): string | null {
+  try {
+    const token = sessionStorage.getItem(MANAGEMENT_TOKEN_KEY);
+    const expiresRaw = sessionStorage.getItem(MANAGEMENT_EXPIRES_KEY);
+    if (!token) return null;
+    if (expiresRaw) {
+      const expiresAt = Number(expiresRaw);
+      if (!Number.isNaN(expiresAt) && Date.now() > expiresAt) {
+        sessionStorage.removeItem(MANAGEMENT_TOKEN_KEY);
+        sessionStorage.removeItem(MANAGEMENT_EXPIRES_KEY);
+        return null;
+      }
+    }
+    return token;
+  } catch {
+    return null;
+  }
+}
+
+export function App() {
+  const isJoseOnly = useMemo(() => detectJoseOnlyMode(), []);
   const deviceId = useMemo(() => getOrCreateDeviceId(), []);
+
+  // Sem tela intermediária: ?app=jose vai direto para Jôse; link principal vai direto para Gestão
+  const activeProfile: UserProfileRole = isJoseOnly ? 'consultora' : 'gestao';
 
   const [scriptUrl, setScriptUrl] = useState<string>(() =>
     initializeAppsScriptUrlFromQuery()
   );
-  const [isLocalOnly, setIsLocalOnly] = useState<boolean>(() => {
-    const url = initializeAppsScriptUrlFromQuery();
-    return url ? false : loadLocalModeEnabled();
-  });
-  const [showSheetsSetup, setShowSheetsSetup] = useState<boolean>(false);
-
-  const [pinClaimed, setPinClaimed] = useState<boolean | null>(() =>
-    isLocalOnly ? getLocalOnlyPinClaimed() : null
+  const [localMode, setLocalMode] = useState<boolean>(() =>
+    loadLocalModeEnabled()
+  );
+  const [mgmtToken, setMgmtToken] = useState<string | null>(() =>
+    isJoseOnly ? null : loadStoredManagementToken()
   );
 
-  const [profileRole, setProfileRole] = useState<UserProfileRole | null>(() =>
-    loadSavedProfileRole()
+  const [entries, setEntries] = useState<RouteEntry[]>(
+    () => loadCachedSnapshot().entries
   );
-  // Session token lives strictly in React memory (never persisted to localStorage)
-  const [gestaoToken, setGestaoToken] = useState<string | null>(null);
-
-  // Gestão PIN form state
-  const [showPinForm, setShowPinForm] = useState(false);
-  const [pinInput, setPinInput] = useState('');
-  const [pinConfirmInput, setPinConfirmInput] = useState('');
-  const [pinError, setPinError] = useState('');
-  const [isVerifyingPin, setIsVerifyingPin] = useState(false);
-
-  const [activeView, setActiveView] = useState<AppView>('gestor');
-
-  const initialCache = useMemo(() => loadCachedSnapshot(), []);
-  const [entries, setEntries] = useState<RouteEntry[]>(initialCache.entries);
   const [routeClients, setRouteClients] = useState<RouteClientItem[]>(
-    initialCache.routeClients
+    () => loadCachedSnapshot().routeClients
   );
   const [closedDays, setClosedDays] = useState<ClosedDayInfo[]>(
-    initialCache.closedDays
+    () => loadCachedSnapshot().closedDays
   );
   const [pendingOps, setPendingOps] = useState<PendingOperation[]>(() =>
     loadPendingOps()
   );
 
-  const [savedConsultora, setSavedConsultora] = useState<string>(() =>
-    loadSavedConsultora()
+  const [pinClaimed, setPinClaimed] = useState<boolean>(() => {
+    const cached = loadCachedSnapshot();
+    if (typeof cached.pinClaimed === 'boolean') return cached.pinClaimed;
+    return getLocalOnlyPinClaimed();
+  });
+
+  // PIN unlock state (apenas no modo Gestão quando ainda não desbloqueado)
+  const [pinInput, setPinInput] = useState<string>('');
+  const [pinConfirmInput, setPinConfirmInput] = useState<string>('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinSubmitting, setPinSubmitting] = useState<boolean>(false);
+
+  // Sync status
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [gestorDate, setGestorDate] = useState<string>(() => getTodayISO());
-  const [gestorConsultora, setGestorConsultora] = useState<string>('Todas');
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
-  const isSyncingRef = useRef(false);
-  const isGestaoVerified = profileRole === 'gestao' && Boolean(gestaoToken);
+  const syncingRef = useRef(false);
 
-  // Persist snapshot locally for instant offline startup
+  const isConnectedMode = Boolean(scriptUrl) && !localMode;
+  const isSetupRequired = !scriptUrl && !localMode;
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
   useEffect(() => {
     saveCachedSnapshot({
       entries,
       routeClients,
       closedDays,
-      pinClaimed: pinClaimed ?? undefined,
+      pinClaimed,
     });
   }, [entries, routeClients, closedDays, pinClaimed]);
 
@@ -122,887 +171,582 @@ export default function App() {
     savePendingOps(pendingOps);
   }, [pendingOps]);
 
-  // Ping Apps Script on startup to verify PIN setup status
-  useEffect(() => {
-    if (isLocalOnly) {
-      setPinClaimed(getLocalOnlyPinClaimed());
-      return;
-    }
-    if (!scriptUrl) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-
-    let cancelled = false;
-    pingAppsScript(scriptUrl)
-      .then((res) => {
-        if (!cancelled) {
-          setPinClaimed(Boolean(res.pinClaimed));
-        }
-      })
-      .catch(() => {
-        // Offline or transient failure: keep cached status
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [scriptUrl, isLocalOnly]);
-
-  // Flush pending offline ops and pull latest data from Google Sheets
-  const syncNow = useCallback(async () => {
-    if (isLocalOnly || !scriptUrl || !profileRole) return;
-    if (profileRole === 'gestao' && !gestaoToken) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    if (isSyncingRef.current) return;
-
-    isSyncingRef.current = true;
+  const clearManagementSession = useCallback(() => {
+    setMgmtToken(null);
     try {
-      // 1. Flush queued offline mutations in FIFO order
-      let currentOps = loadPendingOps();
-      const remainingOps: PendingOperation[] = [];
-      let failedFlush = false;
+      sessionStorage.removeItem(MANAGEMENT_TOKEN_KEY);
+      sessionStorage.removeItem(MANAGEMENT_EXPIRES_KEY);
+    } catch {
+      // Ignore
+    }
+  }, []);
 
-      for (const op of currentOps) {
-        if (failedFlush) {
-          remainingOps.push(op);
-          continue;
-        }
-        try {
-          if (op.action === 'addEntry') {
+  const persistManagementSession = useCallback(
+    (token: string, expiresInMs?: number) => {
+      setMgmtToken(token);
+      try {
+        sessionStorage.setItem(MANAGEMENT_TOKEN_KEY, token);
+        const expiry = Date.now() + (expiresInMs || 8 * 60 * 60 * 1000);
+        sessionStorage.setItem(MANAGEMENT_EXPIRES_KEY, String(expiry));
+      } catch {
+        // Ignore
+      }
+    },
+    []
+  );
+
+  const performSync = useCallback(
+    async (silent = false) => {
+      if (!isConnectedMode || !scriptUrl) return;
+      if (activeProfile === 'gestao' && !mgmtToken) return;
+      if (!isOnline) return;
+      if (syncingRef.current) return;
+
+      syncingRef.current = true;
+      if (!silent) setIsSyncing(true);
+
+      try {
+        let queue = loadPendingOps();
+        while (queue.length > 0) {
+          const currentOp = queue[0];
+          if (currentOp.action === 'addEntry') {
             await callAppsScript(scriptUrl, {
               action: 'addEntry',
+              role: activeProfile,
               deviceId,
-              entry: op.entry,
+              token: activeProfile === 'gestao' ? mgmtToken : undefined,
+              entry: currentOp.entry,
             });
-          } else if (op.action === 'deleteEntry') {
+          } else if (currentOp.action === 'deleteEntry') {
             await callAppsScript(scriptUrl, {
               action: 'deleteEntry',
+              role: activeProfile,
               deviceId,
-              token: gestaoToken || undefined,
-              id: op.id,
+              token: activeProfile === 'gestao' ? mgmtToken : undefined,
+              id: currentOp.id,
             });
           }
-        } catch {
-          failedFlush = true;
-          remainingOps.push(op);
+          queue = queue.slice(1);
+          savePendingOps(queue);
+          setPendingOps(queue);
         }
-      }
 
-      if (remainingOps.length !== currentOps.length) {
-        currentOps = remainingOps;
-        setPendingOps(remainingOps);
-        savePendingOps(remainingOps);
-      }
+        const snapshot = await syncWithAppsScript(
+          scriptUrl,
+          activeProfile,
+          deviceId,
+          mgmtToken
+        );
 
-      // 2. Pull fresh state from Google Sheets
-      const snap = await syncWithAppsScript(
-        scriptUrl,
-        profileRole,
-        deviceId,
-        gestaoToken
-      );
-
-      setPinClaimed(Boolean(snap.pinClaimed));
-
-      // Merge any still-pending local additions so UI never loses unsynced work
-      const pendingAddMap = new Map<string, RouteEntry>();
-      const pendingDeleteIds = new Set<string>();
-      for (const op of currentOps) {
-        if (op.action === 'addEntry') {
-          pendingAddMap.set(op.entry.id, {
-            ...op.entry,
-            createdByUid: deviceId,
-            hasPendingWrites: true,
-          });
-        } else if (op.action === 'deleteEntry') {
-          pendingDeleteIds.add(op.id);
+        setEntries(snapshot.entries || []);
+        setRouteClients(snapshot.routeClients || []);
+        setClosedDays(snapshot.closedDays || []);
+        if (typeof snapshot.pinClaimed === 'boolean') {
+          setPinClaimed(snapshot.pinClaimed);
         }
-      }
-
-      const mergedEntries: RouteEntry[] = snap.entries
-        .filter((e) => !pendingDeleteIds.has(e.id))
-        .map((e) => ({ ...e, hasPendingWrites: false }));
-
-      for (const [id, pendingEntry] of pendingAddMap.entries()) {
-        if (!mergedEntries.some((e) => e.id === id)) {
-          mergedEntries.push(pendingEntry);
+        setSyncError(null);
+        setLastSyncAt(
+          new Date().toLocaleTimeString('pt-BR', {
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Erro ao sincronizar planilha.';
+        setSyncError(msg);
+        if (
+          msg.toLowerCase().includes('sessão') ||
+          msg.toLowerCase().includes('expirada') ||
+          msg.toLowerCase().includes('pin')
+        ) {
+          clearManagementSession();
         }
+      } finally {
+        syncingRef.current = false;
+        setIsSyncing(false);
       }
+    },
+    [
+      isConnectedMode,
+      scriptUrl,
+      activeProfile,
+      isOnline,
+      deviceId,
+      mgmtToken,
+      clearManagementSession,
+    ]
+  );
 
-      setEntries(mergedEntries);
-      setRouteClients(snap.routeClients);
-      setClosedDays(snap.closedDays);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('expirada') && profileRole === 'gestao') {
-        setGestaoToken(null);
-        setShowPinForm(true);
-        setPinError('Sessão da Gestão expirada. Digite seu PIN novamente.');
-      }
-    } finally {
-      isSyncingRef.current = false;
-    }
-  }, [isLocalOnly, scriptUrl, profileRole, gestaoToken, deviceId]);
-
-  // Initial sync + periodic sync + online reconnect listener
   useEffect(() => {
-    void syncNow();
+    if (!isConnectedMode) return;
+    if (activeProfile === 'gestao' && !mgmtToken) return;
+    void performSync(false);
+  }, [isConnectedMode, activeProfile, mgmtToken, isOnline, performSync]);
 
-    const onOnline = () => {
-      void syncNow();
-    };
-    const onVisibility = () => {
+  useEffect(() => {
+    if (!isConnectedMode) return;
+    if (activeProfile === 'gestao' && !mgmtToken) return;
+
+    const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void syncNow();
+        void performSync(true);
       }
-    };
+    }, 12000);
 
-    window.addEventListener('online', onOnline);
-    document.addEventListener('visibilitychange', onVisibility);
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void syncNow();
-      }
-    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [isConnectedMode, activeProfile, mgmtToken, performSync]);
 
-    return () => {
-      window.removeEventListener('online', onOnline);
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.clearInterval(interval);
-    };
-  }, [syncNow]);
-
-  const handleConnectSheetsUrl = (url: string, remotePinClaimed: boolean) => {
-    saveAppsScriptUrl(url);
-    setLocalModeEnabled(false);
-    setIsLocalOnly(false);
-    setScriptUrl(url);
-    setPinClaimed(remotePinClaimed);
-    setShowSheetsSetup(false);
-    setGestaoToken(null);
-  };
-
-  const handleUseLocalMode = () => {
-    setLocalModeEnabled(true);
-    setIsLocalOnly(true);
-    setPinClaimed(getLocalOnlyPinClaimed());
-    setShowSheetsSetup(false);
-  };
-
-  const handleSelectJose = () => {
-    setProfileRole('jose');
-    saveProfileRole('jose');
-    saveConsultoraName(DEFAULT_CONSULTORA_NAME);
-    setSavedConsultora(DEFAULT_CONSULTORA_NAME);
-    setGestaoToken(null);
-    setShowPinForm(false);
-    setPinError('');
-  };
-
-  const handleUnlockGestao = async (e: React.FormEvent) => {
+  const handleSubmitPin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const pin = pinInput.trim();
-    if (pin.length < 4 || pin.length > 20) {
-      setPinError('O PIN da Gestão deve ter entre 4 e 20 caracteres.');
+    const cleaned = pinInput.trim();
+    if (!/^\d{4,8}$/.test(cleaned)) {
+      setPinError('Digite um PIN numérico de 4 a 8 dígitos.');
       return;
     }
 
-    const needsClaim = pinClaimed === false;
-    if (needsClaim && pin !== pinConfirmInput.trim()) {
-      setPinError('Os dois campos do PIN não conferem.');
+    if (!pinClaimed && cleaned !== pinConfirmInput.trim()) {
+      setPinError('Os dois campos do PIN não coincidem.');
       return;
     }
 
-    setPinError('');
-    setIsVerifyingPin(true);
+    setPinSubmitting(true);
+    setPinError(null);
+
     try {
-      if (isLocalOnly) {
-        const ok = await claimOrVerifyLocalOnlyPin(pin);
-        if (!ok) {
-          setPinError('PIN da Gestão incorreto.');
+      if (isConnectedMode && scriptUrl) {
+        const res = await callAppsScript<{
+          ok: boolean;
+          token: string;
+          expiresInMs?: number;
+          pinClaimed?: boolean;
+        }>(scriptUrl, {
+          action: 'verifyPin',
+          pin: cleaned,
+          deviceId,
+        });
+
+        persistManagementSession(res.token, res.expiresInMs);
+        setPinClaimed(true);
+      } else {
+        const valid = await claimOrVerifyLocalOnlyPin(cleaned);
+        if (!valid) {
+          setPinError('PIN incorreto.');
+          setPinSubmitting(false);
           return;
         }
+        persistManagementSession('local-mgmt-token');
         setPinClaimed(true);
-        setGestaoToken('local-session');
-        setProfileRole('gestao');
-        saveProfileRole('gestao');
-        setActiveView('gestor');
-        setShowPinForm(false);
-        setPinInput('');
-        setPinConfirmInput('');
-        return;
       }
 
-      const res = await callAppsScript<{
-        ok: boolean;
-        token: string;
-        pinClaimed?: boolean;
-        needsClaim?: boolean;
-      }>(scriptUrl, {
-        action: needsClaim ? 'claimGestaoPin' : 'loginGestao',
-        pin,
-      });
-
-      setPinClaimed(true);
-      setGestaoToken(res.token);
-      setProfileRole('gestao');
-      saveProfileRole('gestao');
-      setActiveView('gestor');
-      setShowPinForm(false);
       setPinInput('');
       setPinConfirmInput('');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Crie primeiro')) {
-        setPinClaimed(false);
-      }
-      setPinError(msg || 'Não foi possível validar o PIN.');
+      setPinError(
+        err instanceof Error ? err.message : 'Não foi possível validar o PIN.'
+      );
     } finally {
-      setIsVerifyingPin(false);
+      setPinSubmitting(false);
     }
   };
 
-  const handleSwitchProfile = async () => {
-    if (!isLocalOnly && scriptUrl && gestaoToken) {
-      void callAppsScript(scriptUrl, {
-        action: 'logoutGestao',
-        token: gestaoToken,
-      }).catch(() => {});
-    }
-    setGestaoToken(null);
-    setProfileRole(null);
-    saveProfileRole(null);
-    setShowPinForm(false);
+  const handleLockManagement = () => {
+    clearManagementSession();
     setPinInput('');
     setPinConfirmInput('');
-    setPinError('');
+    setPinError(null);
   };
 
-  const handleSaveConsultora = (name: string) => {
-    setSavedConsultora(name);
-    saveConsultoraName(name);
+  const handleConnectUrl = (url: string) => {
+    saveAppsScriptUrl(url);
+    setLocalModeEnabled(false);
+    setScriptUrl(url);
+    setLocalMode(false);
+    setSyncError(null);
   };
 
-  const handleAddEntry = async (newEntry: NewRouteEntryPayload) => {
-    const lock = getDateLockStatus(newEntry.dataRota, entries, closedDays);
-    if (lock.locked) return;
+  const handleEnableLocalMode = () => {
+    setLocalModeEnabled(true);
+    setLocalMode(true);
+  };
 
-    const entryId = `entry-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const nowIso = new Date().toISOString();
-    const optimistic: RouteEntry = {
-      ...newEntry,
-      id: entryId,
-      createdByUid: deviceId,
-      criadoEm: nowIso,
-      hasPendingWrites: !isLocalOnly,
+  const handleDisconnectUrl = () => {
+    saveAppsScriptUrl('');
+    setLocalModeEnabled(false);
+    setScriptUrl('');
+    setLocalMode(false);
+    clearManagementSession();
+  };
+
+  const handleAddEntry = async (payload: NewRouteEntryPayload) => {
+    const newEntry: RouteEntry = {
+      ...payload,
+      id: generateEntryId(),
+      criadoEm: new Date().toISOString(),
     };
 
-    setEntries((prev) => [...prev, optimistic]);
+    setEntries((prev) => [newEntry, ...prev]);
 
-    if (isLocalOnly) return;
+    const existsClient = routeClients.some(
+      (c) =>
+        c.empresa === payload.empresa &&
+        c.cliente.trim().toLowerCase() === payload.cliente.trim().toLowerCase()
+    );
+    if (!existsClient) {
+      setRouteClients((prev) => [
+        ...prev,
+        {
+          id: `cli-${Date.now()}`,
+          empresa: payload.empresa,
+          cliente: payload.cliente.trim(),
+          rota: payload.rota.trim() || 'Rota Geral',
+          ativo: true,
+        },
+      ]);
+    }
 
-    const queueOp: PendingOperation = {
-      opId: `op-${Date.now()}`,
+    if (!isConnectedMode || !scriptUrl) return;
+
+    const op: PendingOperation = {
+      opId: generateOpId(),
       action: 'addEntry',
       entry: {
-        ...newEntry,
-        id: entryId,
-        criadoEm: nowIso,
+        ...payload,
+        id: newEntry.id,
+        criadoEm: newEntry.criadoEm,
       },
     };
 
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setPendingOps((prev) => [...prev, queueOp]);
+    if (!isOnline) {
+      setPendingOps((prev) => [...prev, op]);
       return;
     }
 
     try {
       await callAppsScript(scriptUrl, {
         action: 'addEntry',
+        role: activeProfile,
         deviceId,
-        entry: queueOp.entry,
+        token: activeProfile === 'gestao' ? mgmtToken : undefined,
+        entry: op.entry,
       });
-      setEntries((prev) =>
-        prev.map((item) =>
-          item.id === entryId ? { ...item, hasPendingWrites: false } : item
-        )
-      );
+      void performSync(true);
     } catch {
-      // Queue offline retry without losing data
-      setPendingOps((prev) => [...prev, queueOp]);
+      setPendingOps((prev) => [...prev, op]);
     }
   };
 
   const handleDeleteEntry = async (id: string) => {
-    const target = entries.find((item) => item.id === id);
-    if (target) {
-      const lock = getDateLockStatus(target.dataRota, entries, closedDays);
-      if (lock.locked) return;
-    }
-
     setEntries((prev) => prev.filter((item) => item.id !== id));
 
-    // If it was never synced yet, just cancel its pending add op
-    const wasPendingAdd = pendingOps.some(
-      (op) => op.action === 'addEntry' && op.entry.id === id
-    );
-    if (wasPendingAdd) {
-      setPendingOps((prev) =>
-        prev.filter((op) => !(op.action === 'addEntry' && op.entry.id === id))
-      );
-      return;
-    }
+    if (!isConnectedMode || !scriptUrl) return;
 
-    if (isLocalOnly) return;
-
-    const deleteOp: PendingOperation = {
-      opId: `op-del-${Date.now()}`,
+    const op: PendingOperation = {
+      opId: generateOpId(),
       action: 'deleteEntry',
       id,
     };
 
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setPendingOps((prev) => [...prev, deleteOp]);
+    if (!isOnline) {
+      setPendingOps((prev) => [...prev, op]);
       return;
     }
 
     try {
       await callAppsScript(scriptUrl, {
         action: 'deleteEntry',
+        role: activeProfile,
         deviceId,
-        token: gestaoToken || undefined,
+        token: activeProfile === 'gestao' ? mgmtToken : undefined,
         id,
       });
+      void performSync(true);
     } catch {
-      setPendingOps((prev) => [...prev, deleteOp]);
+      setPendingOps((prev) => [...prev, op]);
     }
   };
 
-  const handleAddRouteClients = async (
-    clients: Array<{ codigoCliente: string; nomeCliente: string }>,
-    dataRota: string,
-    consultora: string
+  const handleSaveRouteClients = async (updatedClients: RouteClientItem[]) => {
+    setRouteClients(updatedClients);
+    if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
+
+    await callAppsScript(scriptUrl, {
+      action: 'saveRouteClients',
+      role: 'gestao',
+      deviceId,
+      token: mgmtToken,
+      clients: updatedClients,
+    });
+    void performSync(true);
+  };
+
+  const handleToggleDayClosure = async (
+    date: string,
+    close: boolean,
+    observacao?: string
   ) => {
-    if (!isGestaoVerified || clients.length === 0) return;
-
-    if (isLocalOnly) {
-      const ts = Date.now();
-      const added: RouteClientItem[] = clients.map((c, idx) => ({
-        id: `cli-${ts}-${idx}`,
-        dataRota,
-        consultora,
-        codigoCliente: c.codigoCliente,
-        nomeCliente: c.nomeCliente,
-      }));
-      setRouteClients((prev) => [...prev, ...added]);
-      return;
+    if (close) {
+      const info: ClosedDayInfo = {
+        data: date,
+        fechadoPor: 'Gestão',
+        fechadoEm: new Date().toISOString(),
+        observacao,
+      };
+      setClosedDays((prev) => [
+        ...prev.filter((d) => d.data !== date),
+        info,
+      ]);
+    } else {
+      setClosedDays((prev) => prev.filter((d) => d.data !== date));
     }
 
-    await callAppsScript(scriptUrl, {
-      action: 'addRouteClients',
-      token: gestaoToken,
-      dataRota,
-      consultora,
-      clients,
-    });
-    await syncNow();
-  };
-
-  const handleDeleteRouteClient = async (id: string) => {
-    if (!isGestaoVerified) return;
-    setRouteClients((prev) => prev.filter((c) => c.id !== id));
-    if (isLocalOnly) return;
+    if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
     await callAppsScript(scriptUrl, {
-      action: 'deleteRouteClient',
-      token: gestaoToken,
-      id,
+      action: close ? 'closeDay' : 'reopenDay',
+      role: 'gestao',
+      deviceId,
+      token: mgmtToken,
+      data: date,
+      observacao: observacao || '',
     });
+    void performSync(true);
   };
 
-  const handleCloseDay = async (dataRota: string) => {
-    if (!isGestaoVerified) return;
-    setClosedDays((prev) =>
-      prev.some((d) => d.dataRota === dataRota)
-        ? prev
-        : [...prev, { dataRota, fechadoEm: new Date().toISOString() }]
-    );
-    if (isLocalOnly) return;
-
-    await callAppsScript(scriptUrl, {
-      action: 'closeDay',
-      token: gestaoToken,
-      dataRota,
-    });
-  };
-
-  const handleReopenDay = async (dataRota: string) => {
-    if (!isGestaoVerified) return;
-    setClosedDays((prev) => prev.filter((d) => d.dataRota !== dataRota));
-    if (isLocalOnly) return;
-
-    await callAppsScript(scriptUrl, {
-      action: 'reopenDay',
-      token: gestaoToken,
-      dataRota,
-    });
-  };
-
-  const handleUpdateGestaoPin = async (newPin: string) => {
-    if (!isGestaoVerified) return;
-    if (isLocalOnly) {
+  const handleChangePin = async (currentPin: string, newPin: string) => {
+    if (!isConnectedMode || !scriptUrl || !mgmtToken) {
+      const ok = await claimOrVerifyLocalOnlyPin(currentPin);
+      if (!ok) throw new Error('PIN atual incorreto.');
       await updateLocalOnlyPin(newPin);
       return;
     }
-    await callAppsScript(scriptUrl, {
-      action: 'changeGestaoPin',
-      token: gestaoToken,
+
+    const res = await callAppsScript<{
+      ok: boolean;
+      token?: string;
+      expiresInMs?: number;
+    }>(scriptUrl, {
+      action: 'changePin',
+      role: 'gestao',
+      deviceId,
+      token: mgmtToken,
+      currentPin,
       newPin,
     });
-  };
 
-  const handleSeedSampleData = async () => {
-    if (!isGestaoVerified) return;
-    if (isLocalOnly) {
-      const today = getTodayISO();
-      const ts = Date.now();
-      const samples: RouteEntry[] = [
-        {
-          id: `seed-${ts}-0`,
-          dataRota: today,
-          consultora: DEFAULT_CONSULTORA_NAME,
-          codigoCliente: '1042',
-          duplicata: '01/02',
-          nomeCliente: 'Salão Beleza Pura Ltda',
-          pagoPorTerceiro: false,
-          nomePagador: '',
-          tipoRecebimento: 'Nota já Vendida',
-          situacaoTitulo: 'Quitando Tudo',
-          formaPagamento: 'Dinheiro',
-          valor: 245.5,
-          observacao: 'Quitação da parcela 01/02 em espécie.',
-          createdByUid: deviceId,
-          criadoEm: new Date().toISOString(),
-        },
-        {
-          id: `seed-${ts}-1`,
-          dataRota: today,
-          consultora: DEFAULT_CONSULTORA_NAME,
-          codigoCliente: '1089',
-          duplicata: '02/03',
-          nomeCliente: 'Maria Aparecida Ferreira',
-          pagoPorTerceiro: true,
-          nomePagador: 'João Carlos Ferreira (Esposo)',
-          tipoRecebimento: 'Nota já Vendida',
-          situacaoTitulo: 'Haver',
-          formaPagamento: 'PIX',
-          valor: 180.0,
-          observacao: 'PIX enviado da conta do esposo; abatimento parcial (Haver).',
-          createdByUid: deviceId,
-          criadoEm: new Date().toISOString(),
-        },
-        {
-          id: `seed-${ts}-2`,
-          dataRota: today,
-          consultora: DEFAULT_CONSULTORA_NAME,
-          codigoCliente: '1124',
-          duplicata: '01/01',
-          nomeCliente: 'Camila Mendes Studio Hair',
-          pagoPorTerceiro: false,
-          nomePagador: '',
-          tipoRecebimento: 'Venda Feita no Dia',
-          situacaoTitulo: 'Quitando Tudo',
-          formaPagamento: 'Cartão de Crédito',
-          valor: 365.9,
-          observacao: '',
-          createdByUid: deviceId,
-          criadoEm: new Date().toISOString(),
-        },
-      ];
-      setEntries((prev) => [...prev, ...samples]);
-      return;
+    if (res.token) {
+      persistManagementSession(res.token, res.expiresInMs);
     }
-
-    await callAppsScript(scriptUrl, {
-      action: 'seedSamples',
-      token: gestaoToken,
-      deviceId,
-    });
-    await syncNow();
   };
 
-  const handleClearDayEntries = async (dataRota: string) => {
-    if (!isGestaoVerified) return;
-    setEntries((prev) => prev.filter((e) => e.dataRota !== dataRota));
-    if (isLocalOnly) return;
-
-    await callAppsScript(scriptUrl, {
-      action: 'clearDayEntries',
-      token: gestaoToken,
-      dataRota,
-    });
-    await syncNow();
-  };
-
-  const pendingWritesCount = useMemo(() => {
-    const pendingEntries = entries.filter((e) => e.hasPendingWrites).length;
-    return Math.max(pendingEntries, pendingOps.length);
-  }, [entries, pendingOps]);
-
-  const joseVisibleEntries = useMemo(
-    () =>
-      entries.filter(
-        (e) => !e.createdByUid || e.createdByUid === deviceId
-      ),
-    [entries, deviceId]
+  const todayISO = getTodayISO();
+  const isTodayClosed = useMemo(
+    () => closedDays.some((d) => d.data === todayISO),
+    [closedDays, todayISO]
   );
 
-  const printFallbackEntries = useMemo(() => {
-    return entries.filter((entry) => {
-      if (gestorDate && entry.dataRota !== gestorDate) return false;
-      if (
-        gestorConsultora !== 'Todas' &&
-        normalizeName(entry.consultora) !== normalizeName(gestorConsultora)
-      ) {
-        return false;
-      }
-      return true;
-    });
-  }, [entries, gestorDate, gestorConsultora]);
-
-  const printFallbackLocked = useMemo(
-    () => getDateLockStatus(gestorDate, entries, closedDays).locked,
-    [gestorDate, entries, closedDays]
-  );
-
-  // Tela de configuração inicial do Google Planilhas (Apps Script)
-  if ((!scriptUrl && !isLocalOnly) || showSheetsSetup) {
+  // Passo 1: Configuração da planilha (caso desconectada)
+  if (isSetupRequired) {
     return (
       <SheetsSetupCard
         initialUrl={scriptUrl}
-        onConnectUrl={handleConnectSheetsUrl}
-        onUseLocalMode={!scriptUrl ? handleUseLocalMode : undefined}
-        onCancel={showSheetsSetup ? () => setShowSheetsSetup(false) : undefined}
+        onConnect={handleConnectUrl}
+        onUseLocalMode={handleEnableLocalMode}
       />
     );
   }
 
-  // Seleção dos 2 usuários: Jôse Barbosa vs Gestão
-  if (!profileRole || (profileRole === 'gestao' && !gestaoToken)) {
-    const isFirstPinSetup = pinClaimed === false;
-
+  // Passo 2: No link principal (PC/Gestão), pede direto o PIN da Gestão sem tela de escolha
+  if (activeProfile === 'gestao' && !mgmtToken) {
     return (
-      <div className="min-h-screen bg-stone-100 flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white rounded-2xl border border-neutral-200 shadow-sm overflow-hidden">
-          <div className="bg-neutral-950 text-white px-6 py-6 border-b-2 border-[#b58938]">
-            <div className="flex items-baseline justify-between">
-              <div className="font-brand-serif">
-                <span className="text-2xl font-bold text-[#b58938]">
-                  IDNARI
-                </span>{' '}
-                <span className="text-xs font-semibold tracking-widest uppercase text-neutral-300">
-                  COSMÉTICOS
-                </span>
-              </div>
-              <div className="text-right">
-                <span className="text-base font-extrabold">JMF</span>{' '}
-                <span className="text-xs tracking-wider uppercase text-neutral-400">
-                  COSMÉTICOS
-                </span>
-              </div>
+      <div className="min-h-screen bg-slate-100 flex flex-col justify-center py-8 px-4 sm:px-6">
+        <div className="max-w-sm w-full mx-auto bg-white rounded-2xl shadow-lg border border-slate-200 overflow-hidden">
+          <div className="bg-slate-900 text-white px-6 py-5 border-b-2 border-amber-400">
+            <div className="flex items-center justify-between text-[11px] font-bold tracking-wider uppercase text-amber-300">
+              <span>Idnari Cosméticos</span>
+              <span>JMF Cosméticos</span>
             </div>
-            <p className="mt-2 text-xs text-neutral-300">
-              Escolha quem está acessando este aparelho
+            <h1 className="text-lg font-extrabold mt-2 flex items-center gap-2">
+              <Lock className="w-5 h-5 text-amber-400" />
+              {pinClaimed ? 'Gestão — Acesso Restrito' : 'Criar PIN da Gestão'}
+            </h1>
+            <p className="text-xs text-slate-300 mt-1">
+              {pinClaimed
+                ? 'Digite o PIN numérico do escritório para abrir o painel.'
+                : 'Defina um PIN de 4 a 8 números para proteger o painel da Gestão.'}
             </p>
           </div>
 
-          <div className="p-6 space-y-3.5">
-            {!showPinForm ? (
-              <>
-                <button
-                  type="button"
-                  onClick={handleSelectJose}
-                  className="w-full p-4 rounded-xl border-2 border-neutral-200 hover:border-[#b58938] bg-white hover:bg-stone-50 text-left transition-colors cursor-pointer flex items-center gap-3.5"
-                >
-                  <div className="w-11 h-11 rounded-xl bg-neutral-950 text-[#b58938] flex items-center justify-center shrink-0">
-                    <UserCheck className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-bold text-neutral-950">
-                      Jôse Barbosa (Consultora)
-                    </p>
-                    <p className="text-xs text-neutral-500 mt-0.5">
-                      Lançar recebimentos em rota e consultar os lançamentos do dia
-                    </p>
-                  </div>
-                </button>
+          <form onSubmit={handleSubmitPin} className="p-6 space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-700 mb-1">
+                {pinClaimed ? 'PIN de Acesso' : 'Novo PIN (4 a 8 números)'}
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={8}
+                autoFocus
+                value={pinInput}
+                onChange={(e) =>
+                  setPinInput(e.target.value.replace(/\D/g, ''))
+                }
+                placeholder="••••"
+                className="w-full px-3.5 py-3 rounded-xl border border-slate-300 text-center text-xl font-bold tracking-widest focus:outline-none focus:ring-2 focus:ring-slate-900"
+              />
+            </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowPinForm(true);
-                    setPinError('');
-                  }}
-                  className="w-full p-4 rounded-xl border-2 border-neutral-200 hover:border-[#1f4e78] bg-white hover:bg-blue-50/30 text-left transition-colors cursor-pointer flex items-center gap-3.5"
-                >
-                  <div className="w-11 h-11 rounded-xl bg-[#1f4e78] text-white flex items-center justify-center shrink-0">
-                    <Shield className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <p className="text-sm font-bold text-neutral-950">
-                      Gestão (Patrão / Fechamento)
-                    </p>
-                    <p className="text-xs text-neutral-500 mt-0.5">
-                      Relatório A4 completo, clientes da rota, fechamento e impressão
-                    </p>
-                  </div>
-                </button>
-              </>
-            ) : (
-              <form
-                onSubmit={(e) => void handleUnlockGestao(e)}
-                className="space-y-3.5"
-              >
-                <div className="flex items-center gap-2 text-sm font-bold text-neutral-900">
-                  <KeyRound className="w-4 h-4 text-[#1f4e78]" />
-                  <span>
-                    {isFirstPinSetup
-                      ? 'Primeiro Acesso: Crie o PIN da Gestão'
-                      : 'Acesso da Gestão'}
-                  </span>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="gestao-pin-input"
-                    className="block text-xs font-semibold text-neutral-600 mb-1"
-                  >
-                    {isFirstPinSetup
-                      ? 'Escolha um PIN pessoal (mín. 4 dígitos)'
-                      : 'Digite o PIN da Gestão'}
-                  </label>
-                  <input
-                    id="gestao-pin-input"
-                    type="password"
-                    autoFocus
-                    minLength={4}
-                    maxLength={20}
-                    value={pinInput}
-                    onChange={(e) => setPinInput(e.target.value)}
-                    placeholder={
-                      isFirstPinSetup ? 'Ex: 2026 ou sua senha' : 'Digite seu PIN'
-                    }
-                    required
-                    className="w-full min-h-[48px] px-3.5 rounded-xl border border-neutral-300 text-base font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#1f4e78]"
-                  />
-                </div>
-
-                {isFirstPinSetup && (
-                  <div>
-                    <label
-                      htmlFor="gestao-pin-confirm"
-                      className="block text-xs font-semibold text-neutral-600 mb-1"
-                    >
-                      Confirme o PIN escolhido
-                    </label>
-                    <input
-                      id="gestao-pin-confirm"
-                      type="password"
-                      minLength={4}
-                      maxLength={20}
-                      value={pinConfirmInput}
-                      onChange={(e) => setPinConfirmInput(e.target.value)}
-                      placeholder="Repita o PIN"
-                      required
-                      className="w-full min-h-[48px] px-3.5 rounded-xl border border-neutral-300 text-base font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#1f4e78]"
-                    />
-                  </div>
-                )}
-
-                {pinError && (
-                  <p className="text-xs font-semibold text-red-700">
-                    {pinError}
-                  </p>
-                )}
-
-                <div className="flex gap-2.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowPinForm(false);
-                      setPinError('');
-                      setPinInput('');
-                      setPinConfirmInput('');
-                    }}
-                    className="h-11 px-4 rounded-xl border border-neutral-300 text-neutral-700 text-xs font-semibold cursor-pointer"
-                  >
-                    Voltar
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isVerifyingPin}
-                    className="flex-1 h-11 rounded-xl bg-[#1f4e78] hover:bg-[#173c5d] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
-                  >
-                    {isVerifyingPin
-                      ? 'Validando...'
-                      : isFirstPinSetup
-                        ? 'Definir PIN e Entrar'
-                        : 'Entrar na Gestão'}
-                  </button>
-                </div>
-              </form>
+            {!pinClaimed && (
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Confirmar Novo PIN
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={8}
+                  value={pinConfirmInput}
+                  onChange={(e) =>
+                    setPinConfirmInput(e.target.value.replace(/\D/g, ''))
+                  }
+                  placeholder="••••"
+                  className="w-full px-3.5 py-3 rounded-xl border border-slate-300 text-center text-xl font-bold tracking-widest focus:outline-none focus:ring-2 focus:ring-slate-900"
+                />
+              </div>
             )}
 
-            <div className="pt-2 flex flex-col items-center gap-2.5">
-              <PWAInstallButton />
-              <button
-                type="button"
-                onClick={() => setShowSheetsSetup(true)}
-                className="text-xs text-neutral-500 hover:text-neutral-900 inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
-                <span>
-                  {isLocalOnly
-                    ? 'Modo Local ativo · Conectar Planilha Google'
-                    : 'Planilha Google conectada · Configurar'}
-                </span>
-              </button>
-            </div>
-          </div>
+            {pinError && (
+              <p className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                {pinError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={pinSubmitting}
+              className="w-full py-3 rounded-xl bg-slate-900 text-white text-sm font-bold hover:bg-slate-800 disabled:opacity-50 transition-colors"
+            >
+              {pinSubmitting ? 'Validando...' : 'Entrar no Painel Gestão'}
+            </button>
+          </form>
         </div>
       </div>
     );
   }
 
+  // Passo 3: Tela final dedicada (Jôse no APK ou Gestão no PC)
   return (
-    <div className="min-h-screen bg-stone-100 text-neutral-900">
-      {/* Barra superior fixa */}
-      <nav
-        aria-label="Navegação do sistema"
-        className="no-print sticky top-0 z-40 h-14 bg-neutral-950/95 backdrop-blur border-b border-neutral-800 px-3 sm:px-6 flex items-center justify-between gap-2"
-      >
-        <div className="flex items-center gap-2 text-xs font-semibold tracking-wide text-neutral-300 whitespace-nowrap shrink-0">
-          <span className="text-[#b58938] font-brand-serif text-base font-bold">
-            IDNARI
-          </span>
-          <span className="text-neutral-600" aria-hidden="true">
-            /
-          </span>
-          <span className="text-white tracking-wider">JMF</span>
-          {!isGestaoVerified && (
-            <span className="hidden sm:inline text-neutral-400 font-normal ml-1">
-              · Consultora Jôse
+    <div className="min-h-screen bg-slate-100 flex flex-col">
+      <header className="no-print sticky top-0 z-30 bg-slate-900 text-white border-b border-slate-800 shadow-sm">
+        <div className="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
+            <span className="font-extrabold text-sm sm:text-base tracking-tight truncate">
+              Idnari &amp; JMF
             </span>
-          )}
-        </div>
-
-        {/* Apenas a Gestão pode alternar entre Visão Patrão/Gestor e Visão Consultora */}
-        {isGestaoVerified && (
-          <div
-            role="tablist"
-            aria-label="Modo de visualização"
-            className="flex items-center gap-1 bg-neutral-900 p-1 rounded-xl border border-neutral-800 overflow-x-auto"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'gestor'}
-              onClick={() => setActiveView('gestor')}
-              className={`h-8 px-2.5 sm:px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeView === 'gestor'
-                  ? 'bg-white text-neutral-950 shadow-sm'
-                  : 'text-neutral-300 hover:text-white'
+            <span
+              className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                activeProfile === 'consultora'
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                  : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
               }`}
             >
-              <Laptop className="w-3.5 h-3.5 shrink-0" />
-              <span>Visão Patrão / Gestor (Notebook &amp; Impressão)</span>
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeView === 'consultora'}
-              onClick={() => setActiveView('consultora')}
-              className={`h-8 px-2.5 sm:px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                activeView === 'consultora'
-                  ? 'bg-white text-neutral-950 shadow-sm'
-                  : 'text-neutral-300 hover:text-white'
-              }`}
-            >
-              <Smartphone className="w-3.5 h-3.5 shrink-0" />
-              <span>Visão Consultora</span>
-            </button>
+              {activeProfile === 'consultora' ? 'Jôse Barbosa' : 'Gestão'}
+            </span>
           </div>
-        )}
 
-        <div className="flex items-center gap-2 shrink-0">
-          <PWAInstallButton />
-          <button
-            type="button"
-            onClick={() => void handleSwitchProfile()}
-            title="Trocar perfil (Jôse / Gestão)"
-            className="h-9 px-2.5 rounded-lg border border-neutral-800 text-neutral-300 hover:text-white hover:bg-neutral-800 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <ArrowLeftRight className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Trocar Usuário</span>
-          </button>
-        </div>
-      </nav>
-
-      {/* Indicador de Modo Offline / Sincronização Pendente */}
-      <OfflineIndicator pendingCount={pendingWritesCount} />
-
-      {/* Conteúdo Principal */}
-      <main>
-        {!isGestaoVerified || activeView === 'consultora' ? (
-          <>
-            <ConsultoraView
-              entries={isGestaoVerified ? entries : joseVisibleEntries}
-              routeClients={routeClients}
-              closedDays={closedDays}
-              savedConsultora={savedConsultora}
-              currentUserUid={deviceId}
-              isAdmin={isGestaoVerified}
-              onSaveConsultora={handleSaveConsultora}
-              onAddEntry={handleAddEntry}
-              onDeleteEntry={handleDeleteEntry}
-            />
-            {isGestaoVerified && (
-              <div className="hidden print-only-container">
-                <A4ReportSheet
-                  entries={printFallbackEntries}
-                  selectedDate={gestorDate}
-                  selectedConsultora={gestorConsultora}
-                  showDeleteControls={false}
-                  isDayLocked={printFallbackLocked}
-                />
-              </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {isConnectedMode ? (
+              <button
+                type="button"
+                onClick={() => void performSync(false)}
+                disabled={isSyncing || !isOnline}
+                title={
+                  syncError
+                    ? `Erro: ${syncError}`
+                    : lastSyncAt
+                    ? `Sincronizado às ${lastSyncAt}`
+                    : 'Sincronizar agora'
+                }
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors"
+              >
+                {!isOnline ? (
+                  <>
+                    <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="hidden sm:inline">Offline</span>
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-emerald-400 ${
+                        isSyncing ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span className="hidden sm:inline">
+                      {pendingOps.length > 0
+                        ? `Pendente (${pendingOps.length})`
+                        : lastSyncAt || 'Sincronizado'}
+                    </span>
+                  </>
+                )}
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 text-amber-300 text-xs font-semibold">
+                <CloudOff className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Local</span>
+              </span>
             )}
-          </>
+
+            {activeProfile === 'gestao' && (
+              <button
+                type="button"
+                onClick={handleLockManagement}
+                title="Bloquear painel da Gestão"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-bold transition-colors"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Bloquear</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {syncError && (
+        <div className="no-print bg-rose-600 text-white text-xs font-semibold px-4 py-2 text-center">
+          Aviso de sincronização: {syncError}
+        </div>
+      )}
+
+      <main className="flex-1">
+        {activeProfile === 'consultora' ? (
+          <ConsultoraView
+            entries={entries}
+            routeClients={routeClients}
+            isTodayClosed={isTodayClosed}
+            onAddEntry={handleAddEntry}
+            onDeleteEntry={handleDeleteEntry}
+          />
         ) : (
           <GestorView
             entries={entries}
             routeClients={routeClients}
             closedDays={closedDays}
-            selectedDate={gestorDate}
-            onChangeDate={setGestorDate}
-            selectedConsultora={gestorConsultora}
-            onChangeConsultora={setGestorConsultora}
-            onRefresh={() => void syncNow()}
-            onDeleteEntry={handleDeleteEntry}
-            onAddEntry={handleAddEntry}
-            onAddRouteClients={handleAddRouteClients}
-            onDeleteRouteClient={handleDeleteRouteClient}
-            onCloseDay={handleCloseDay}
-            onReopenDay={handleReopenDay}
-            onUpdateGestaoPin={handleUpdateGestaoPin}
-            onSeedSampleData={handleSeedSampleData}
-            onClearDayEntries={handleClearDayEntries}
             scriptUrl={scriptUrl}
-            isLocalOnly={isLocalOnly}
-            onOpenSheetsSetup={() => setShowSheetsSetup(true)}
+            isConnectedMode={isConnectedMode}
+            onAddEntry={handleAddEntry}
+            onDeleteEntry={handleDeleteEntry}
+            onSaveRouteClients={handleSaveRouteClients}
+            onToggleDayClosure={handleToggleDayClosure}
+            onChangePin={handleChangePin}
+            onDisconnectUrl={handleDisconnectUrl}
           />
         )}
       </main>
     </div>
   );
 }
+
+export default App;
