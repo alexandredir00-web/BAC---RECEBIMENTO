@@ -6,6 +6,9 @@ import {
   UserProfileRole,
 } from '../types';
 
+const DEFAULT_APPS_SCRIPT_URL =
+  'https://google.com';
+
 const APPS_SCRIPT_URL_KEY = 'idnari_jmf_apps_script_url_v1';
 const LOCAL_MODE_KEY = 'idnari_jmf_local_mode_v1';
 const DEVICE_ID_KEY = 'idnari_jmf_device_id_v1';
@@ -94,7 +97,7 @@ export function loadSavedAppsScriptUrl(): string {
   }
   const envUrl = String(import.meta.env.VITE_APPS_SCRIPT_URL || '').trim();
   if (envUrl && isValidAppsScriptUrl(envUrl)) return envUrl;
-  return '';
+  return DEFAULT_APPS_SCRIPT_URL;
 }
 
 export function saveAppsScriptUrl(url: string): void {
@@ -133,7 +136,7 @@ export function setLocalModeEnabled(enabled: boolean): void {
 
 export function buildShareLinkForConsultora(scriptUrl: string): string {
   const base = `${window.location.origin}${window.location.pathname}`;
-  return `${base}?api=${encodeURIComponent(scriptUrl.trim())}`;
+  return `${base}?app=jose&api=${encodeURIComponent(scriptUrl.trim())}`;
 }
 
 export function loadCachedSnapshot(): SyncSnapshot {
