@@ -96,15 +96,16 @@ export function App() {
   const isJoseOnly = useMemo(() => detectJoseOnlyMode(), []);
   const deviceId = useMemo(() => getOrCreateDeviceId(), []);
 
-  // Sem tela intermediária: ?app=jose vai direto para Jôse; link principal vai direto para Gestão
-  const activeProfile: UserProfileRole = isJoseOnly ? 'consultora' : 'gestao';
-
   const [scriptUrl, setScriptUrl] = useState<string>(() =>
     initializeAppsScriptUrlFromQuery()
   );
   const [localMode, setLocalMode] = useState<boolean>(() =>
     loadLocalModeEnabled()
   );
+
+  // Separação direta por finalidade: APK/Link da Jôse = consultora | PC/Notebook = gestao
+  const activeProfile: UserProfileRole = isJoseOnly ? 'consultora' : 'gestao';
+
   const [mgmtToken, setMgmtToken] = useState<string | null>(() =>
     isJoseOnly ? null : loadStoredManagementToken()
   );
@@ -128,7 +129,7 @@ export function App() {
     return getLocalOnlyPinClaimed();
   });
 
-  // PIN unlock state (apenas no modo Gestão quando ainda não desbloqueado)
+  // PIN unlock state
   const [pinInput, setPinInput] = useState<string>('');
   const [pinConfirmInput, setPinConfirmInput] = useState<string>('');
   const [pinError, setPinError] = useState<string | null>(null);
@@ -158,6 +159,23 @@ export function App() {
     };
   }, []);
 
+  // Verifica status do PIN no servidor ao abrir no PC
+  useEffect(() => {
+    if (isJoseOnly || !isConnectedMode || !scriptUrl || !isOnline) return;
+    callAppsScript<{ ok: boolean; pinClaimed?: boolean }>(scriptUrl, {
+      action: 'ping',
+    })
+      .then((res) => {
+        if (typeof res.pinClaimed === 'boolean') {
+          setPinClaimed(res.pinClaimed);
+        }
+      })
+      .catch(() => {
+        // Ignora erro silencioso de ping
+      });
+  }, [isJoseOnly, isConnectedMode, scriptUrl, isOnline]);
+
+  // Persist snapshot cache
   useEffect(() => {
     saveCachedSnapshot({
       entries,
@@ -167,6 +185,7 @@ export function App() {
     });
   }, [entries, routeClients, closedDays, pinClaimed]);
 
+  // Persist pending offline ops
   useEffect(() => {
     savePendingOps(pendingOps);
   }, [pendingOps]);
@@ -195,6 +214,7 @@ export function App() {
     []
   );
 
+  // Full synchronization: flush pending queue first, then fetch latest snapshot
   const performSync = useCallback(
     async (silent = false) => {
       if (!isConnectedMode || !scriptUrl) return;
@@ -278,12 +298,14 @@ export function App() {
     ]
   );
 
+  // Sync on login / connection / reconnection
   useEffect(() => {
     if (!isConnectedMode) return;
     if (activeProfile === 'gestao' && !mgmtToken) return;
     void performSync(false);
   }, [isConnectedMode, activeProfile, mgmtToken, isOnline, performSync]);
 
+  // Background polling every 12 seconds
   useEffect(() => {
     if (!isConnectedMode) return;
     if (activeProfile === 'gestao' && !mgmtToken) return;
@@ -315,16 +337,26 @@ export function App() {
 
     try {
       if (isConnectedMode && scriptUrl) {
+        const backendAction = pinClaimed ? 'loginGestao' : 'claimGestaoPin';
         const res = await callAppsScript<{
           ok: boolean;
           token: string;
           expiresInMs?: number;
           pinClaimed?: boolean;
+          needsClaim?: boolean;
+          error?: string;
         }>(scriptUrl, {
-          action: 'verifyPin',
+          action: backendAction,
           pin: cleaned,
           deviceId,
         });
+
+        if (res.needsClaim) {
+          setPinClaimed(false);
+          setPinError('Crie primeiro o PIN da Gestão.');
+          setPinSubmitting(false);
+          return;
+        }
 
         persistManagementSession(res.token, res.expiresInMs);
         setPinClaimed(true);
@@ -342,19 +374,25 @@ export function App() {
       setPinInput('');
       setPinConfirmInput('');
     } catch (err) {
-      setPinError(
-        err instanceof Error ? err.message : 'Não foi possível validar o PIN.'
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Não foi possível validar o PIN.';
+      if (msg.toLowerCase().includes('já foi definido')) {
+        setPinClaimed(true);
+      }
+      setPinError(msg);
     } finally {
       setPinSubmitting(false);
     }
   };
 
   const handleLockManagement = () => {
+    if (isConnectedMode && scriptUrl && mgmtToken) {
+      void callAppsScript(scriptUrl, {
+        action: 'logoutGestao',
+        token: mgmtToken,
+      }).catch(() => {});
+    }
     clearManagementSession();
-    setPinInput('');
-    setPinConfirmInput('');
-    setPinError(null);
   };
 
   const handleConnectUrl = (url: string) => {
@@ -378,6 +416,7 @@ export function App() {
     clearManagementSession();
   };
 
+  // Add Entry
   const handleAddEntry = async (payload: NewRouteEntryPayload) => {
     const newEntry: RouteEntry = {
       ...payload,
@@ -386,24 +425,6 @@ export function App() {
     };
 
     setEntries((prev) => [newEntry, ...prev]);
-
-    const existsClient = routeClients.some(
-      (c) =>
-        c.empresa === payload.empresa &&
-        c.cliente.trim().toLowerCase() === payload.cliente.trim().toLowerCase()
-    );
-    if (!existsClient) {
-      setRouteClients((prev) => [
-        ...prev,
-        {
-          id: `cli-${Date.now()}`,
-          empresa: payload.empresa,
-          cliente: payload.cliente.trim(),
-          rota: payload.rota.trim() || 'Rota Geral',
-          ativo: true,
-        },
-      ]);
-    }
 
     if (!isConnectedMode || !scriptUrl) return;
 
@@ -436,6 +457,7 @@ export function App() {
     }
   };
 
+  // Delete Entry
   const handleDeleteEntry = async (id: string) => {
     setEntries((prev) => prev.filter((item) => item.id !== id));
 
@@ -466,20 +488,24 @@ export function App() {
     }
   };
 
+  // Save Route Clients (Gestão only)
   const handleSaveRouteClients = async (updatedClients: RouteClientItem[]) => {
     setRouteClients(updatedClients);
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
     await callAppsScript(scriptUrl, {
-      action: 'saveRouteClients',
+      action: 'addRouteClients',
       role: 'gestao',
       deviceId,
       token: mgmtToken,
+      dataRota: getTodayISO(),
+      consultora: 'JÔSE BARBOSA',
       clients: updatedClients,
     });
     void performSync(true);
   };
 
+  // Close / Reopen Day (Gestão only)
   const handleToggleDayClosure = async (
     date: string,
     close: boolean,
@@ -507,12 +533,13 @@ export function App() {
       role: 'gestao',
       deviceId,
       token: mgmtToken,
-      data: date,
+      dataRota: date,
       observacao: observacao || '',
     });
     void performSync(true);
   };
 
+  // Change Management PIN (Gestão only)
   const handleChangePin = async (currentPin: string, newPin: string) => {
     if (!isConnectedMode || !scriptUrl || !mgmtToken) {
       const ok = await claimOrVerifyLocalOnlyPin(currentPin);
@@ -521,22 +548,16 @@ export function App() {
       return;
     }
 
-    const res = await callAppsScript<{
+    await callAppsScript<{
       ok: boolean;
-      token?: string;
-      expiresInMs?: number;
     }>(scriptUrl, {
-      action: 'changePin',
+      action: 'changeGestaoPin',
       role: 'gestao',
       deviceId,
       token: mgmtToken,
       currentPin,
       newPin,
     });
-
-    if (res.token) {
-      persistManagementSession(res.token, res.expiresInMs);
-    }
   };
 
   const todayISO = getTodayISO();
@@ -545,7 +566,6 @@ export function App() {
     [closedDays, todayISO]
   );
 
-  // Passo 1: Configuração da planilha (caso desconectada)
   if (isSetupRequired) {
     return (
       <SheetsSetupCard
@@ -556,20 +576,22 @@ export function App() {
     );
   }
 
-  // Passo 2: No link principal (PC/Gestão), pede direto o PIN da Gestão sem tela de escolha
+  // Tela exclusiva do PC / Notebook: pede o PIN da Gestão diretamente
   if (activeProfile === 'gestao' && !mgmtToken) {
     return (
-      <div className="min-h-screen bg-slate-100 flex flex-col justify-center py-8 px-4 sm:px-6">
-        <div className="max-w-sm w-full mx-auto bg-white rounded-2xl shadow-lg border border-slate-200 overflow-hidden">
-          <div className="bg-slate-900 text-white px-6 py-5 border-b-2 border-amber-400">
-            <div className="flex items-center justify-between text-[11px] font-bold tracking-wider uppercase text-amber-300">
+      <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
+        <div className="bg-white rounded-2xl max-w-sm w-full overflow-hidden shadow-xl border border-slate-200">
+          <div className="bg-slate-950 p-5 border-b-2 border-amber-500">
+            <div className="flex items-center justify-between text-[11px] font-bold tracking-wider uppercase text-amber-400 mb-3">
               <span>Idnari Cosméticos</span>
               <span>JMF Cosméticos</span>
             </div>
-            <h1 className="text-lg font-extrabold mt-2 flex items-center gap-2">
-              <Lock className="w-5 h-5 text-amber-400" />
-              {pinClaimed ? 'Gestão — Acesso Restrito' : 'Criar PIN da Gestão'}
-            </h1>
+            <div className="flex items-center gap-2.5 text-white">
+              <ShieldCheck className="w-5 h-5 text-amber-400 shrink-0" />
+              <h1 className="text-lg font-extrabold">
+                {pinClaimed ? 'Acesso da Gestão' : 'Criar PIN da Gestão'}
+              </h1>
+            </div>
             <p className="text-xs text-slate-300 mt-1">
               {pinClaimed
                 ? 'Digite o PIN numérico do escritório para abrir o painel.'
@@ -577,9 +599,9 @@ export function App() {
             </p>
           </div>
 
-          <form onSubmit={handleSubmitPin} className="p-6 space-y-4">
+          <form onSubmit={handleSubmitPin} className="p-5 space-y-4">
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">
+              <label className="block text-xs font-bold text-slate-700 mb-1.5">
                 {pinClaimed ? 'PIN de Acesso' : 'Novo PIN (4 a 8 números)'}
               </label>
               <input
@@ -593,13 +615,13 @@ export function App() {
                   setPinInput(e.target.value.replace(/\D/g, ''))
                 }
                 placeholder="••••"
-                className="w-full px-3.5 py-3 rounded-xl border border-slate-300 text-center text-xl font-bold tracking-widest focus:outline-none focus:ring-2 focus:ring-slate-900"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-center text-lg font-bold tracking-widest focus:outline-none focus:ring-2 focus:ring-slate-900"
               />
             </div>
 
             {!pinClaimed && (
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
                   Confirmar Novo PIN
                 </label>
                 <input
@@ -612,7 +634,7 @@ export function App() {
                     setPinConfirmInput(e.target.value.replace(/\D/g, ''))
                   }
                   placeholder="••••"
-                  className="w-full px-3.5 py-3 rounded-xl border border-slate-300 text-center text-xl font-bold tracking-widest focus:outline-none focus:ring-2 focus:ring-slate-900"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-center text-lg font-bold tracking-widest focus:outline-none focus:ring-2 focus:ring-slate-900"
                 />
               </div>
             )}
@@ -626,7 +648,7 @@ export function App() {
             <button
               type="submit"
               disabled={pinSubmitting}
-              className="w-full py-3 rounded-xl bg-slate-900 text-white text-sm font-bold hover:bg-slate-800 disabled:opacity-50 transition-colors"
+              className="w-full py-3 rounded-xl bg-slate-950 text-white text-sm font-bold hover:bg-slate-800 disabled:opacity-50 transition-colors"
             >
               {pinSubmitting ? 'Validando...' : 'Entrar no Painel Gestão'}
             </button>
@@ -636,13 +658,12 @@ export function App() {
     );
   }
 
-  // Passo 3: Tela final dedicada (Jôse no APK ou Gestão no PC)
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col">
-      <header className="no-print sticky top-0 z-30 bg-slate-900 text-white border-b border-slate-800 shadow-sm">
-        <div className="max-w-6xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+      {/* Top Status Bar */}
+      <header className="no-print sticky top-0 z-30 bg-slate-900 text-white border-b border-slate-800">
+        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
-            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0" />
             <span className="font-extrabold text-sm sm:text-base tracking-tight truncate">
               Idnari &amp; JMF
             </span>
@@ -657,7 +678,7 @@ export function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2">
             {isConnectedMode ? (
               <button
                 type="button"
@@ -693,7 +714,7 @@ export function App() {
                 )}
               </button>
             ) : (
-              <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 text-amber-300 text-xs font-semibold">
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-200 text-xs font-semibold">
                 <CloudOff className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Local</span>
               </span>
@@ -704,10 +725,10 @@ export function App() {
                 type="button"
                 onClick={handleLockManagement}
                 title="Bloquear painel da Gestão"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-xs font-bold transition-colors"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-amber-300"
               >
                 <Lock className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Bloquear</span>
+                <span>Sair / Bloquear</span>
               </button>
             )}
           </div>
@@ -715,7 +736,7 @@ export function App() {
       </header>
 
       {syncError && (
-        <div className="no-print bg-rose-600 text-white text-xs font-semibold px-4 py-2 text-center">
+        <div className="no-print bg-rose-600 text-white text-xs font-medium px-4 py-2 text-center">
           Aviso de sincronização: {syncError}
         </div>
       )}
@@ -726,6 +747,7 @@ export function App() {
             entries={entries}
             routeClients={routeClients}
             isTodayClosed={isTodayClosed}
+            pendingCount={pendingOps.length}
             onAddEntry={handleAddEntry}
             onDeleteEntry={handleDeleteEntry}
           />
