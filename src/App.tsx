@@ -4,6 +4,7 @@ import {
   Lock,
   RefreshCw,
   ShieldCheck,
+  User,
   WifiOff,
 } from 'lucide-react';
 import {
@@ -30,9 +31,19 @@ import {
   syncWithAppsScript,
   updateLocalOnlyPin,
 } from './services/sheetsApi';
+import {
+  DEFAULT_CONSULTORA_NAME,
+  getTodayISO,
+  loadSavedConsultora,
+  loadSavedProfileRole,
+  saveConsultoraName,
+  saveProfileRole,
+} from './utils/storage';
 import { SheetsSetupCard } from './components/SheetsSetupCard';
 import { ConsultoraView } from './components/ConsultoraView';
 import { GestorView } from './components/GestorView';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 
 const JOSE_LOCK_STORAGE_KEY = 'idnari_jmf_jose_only_mode_v1';
 const MANAGEMENT_TOKEN_KEY = 'idnari_jmf_mgmt_token_v1';
@@ -54,12 +65,6 @@ function detectJoseOnlyMode(): boolean {
   } catch {
     return false;
   }
-}
-
-function getTodayISO(): string {
-  const now = new Date();
-  const offsetMs = now.getTimezoneOffset() * 60000;
-  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
 }
 
 function generateEntryId(): string {
@@ -92,44 +97,60 @@ function loadStoredManagementToken(): string | null {
   }
 }
 
-// Sanitiza cada item vindo da planilha ou do cache para evitar "Cannot read properties of undefined (reading 'trim')"
 function sanitizeEntry(raw: Partial<RouteEntry>, idx: number): RouteEntry {
+  const legacyRaw = raw as Partial<RouteEntry> & {
+    data?: string;
+    cliente?: string;
+    observacoes?: string;
+  };
   return {
     id: String(raw?.id || `ent-${idx}`),
-    dataRota: String(raw?.dataRota || (raw as { data?: string })?.data || getTodayISO()),
-    empresa: raw?.empresa === 'JMF Cosméticos' ? 'JMF Cosméticos' : 'Idnari Cosméticos',
-    consultora: String(raw?.consultora || 'Jôse Barbosa'),
+    dataRota: String(raw?.dataRota || legacyRaw?.data || getTodayISO()),
+    consultora: String(raw?.consultora || DEFAULT_CONSULTORA_NAME),
     codigoCliente: String(raw?.codigoCliente || ''),
-    nomeCliente: String(raw?.nomeCliente || (raw as { cliente?: string })?.cliente || 'Cliente não informado'),
     duplicata: String(raw?.duplicata || ''),
+    nomeCliente: String(
+      raw?.nomeCliente || legacyRaw?.cliente || 'Cliente não informado'
+    ),
     pagoPorTerceiro: Boolean(raw?.pagoPorTerceiro),
     nomePagador: String(raw?.nomePagador || ''),
-    tipoRecebimento: raw?.tipoRecebimento === 'Venda Feita no Dia' ? 'Venda Feita no Dia' : 'Nota já Vendida',
-    situacaoTitulo: raw?.situacaoTitulo === 'Haver' ? 'Haver' : 'Quitando Tudo',
-    formaPagamento: (raw?.formaPagamento || 'Dinheiro') as RouteEntry['formaPagamento'],
+    tipoRecebimento:
+      raw?.tipoRecebimento === 'Venda Feita no Dia'
+        ? 'Venda Feita no Dia'
+        : 'Nota já Vendida',
+    situacaoTitulo:
+      raw?.situacaoTitulo === 'Haver' ? 'Haver' : 'Quitando Tudo',
+    formaPagamento: (raw?.formaPagamento ||
+      'Dinheiro') as RouteEntry['formaPagamento'],
     valor: Number(raw?.valor) || 0,
-    observacoes: String(raw?.observacoes || ''),
+    observacao: String(raw?.observacao ?? legacyRaw?.observacoes ?? ''),
+    createdByUid: raw?.createdByUid ? String(raw.createdByUid) : undefined,
     criadoEm: String(raw?.criadoEm || new Date().toISOString()),
+    hasPendingWrites: Boolean(raw?.hasPendingWrites),
   };
 }
 
-function sanitizeClient(raw: Partial<RouteClientItem>, idx: number): RouteClientItem {
+function sanitizeClient(
+  raw: Partial<RouteClientItem>,
+  idx: number
+): RouteClientItem {
+  const legacyRaw = raw as Partial<RouteClientItem> & { cliente?: string };
   return {
     id: String(raw?.id || `cli-${idx}`),
     dataRota: String(raw?.dataRota || ''),
-    consultora: String(raw?.consultora || 'Jôse Barbosa'),
+    consultora: String(raw?.consultora || DEFAULT_CONSULTORA_NAME),
     codigoCliente: String(raw?.codigoCliente || ''),
-    nomeCliente: String(raw?.nomeCliente || (raw as { cliente?: string })?.cliente || ''),
-    status: raw?.status === 'Pago' ? 'Pago' : 'Pendente',
+    nomeCliente: String(raw?.nomeCliente || legacyRaw?.cliente || ''),
+    createdByUid: raw?.createdByUid ? String(raw.createdByUid) : undefined,
   };
 }
 
 function sanitizeClosedDay(raw: Partial<ClosedDayInfo>): ClosedDayInfo {
+  const legacyRaw = raw as Partial<ClosedDayInfo> & { data?: string };
   return {
-    dataRota: String(raw?.dataRota || (raw as { data?: string })?.data || ''),
-    fechadoPor: String(raw?.fechadoPor || 'Gestão'),
+    dataRota: String(raw?.dataRota || legacyRaw?.data || ''),
     fechadoEm: String(raw?.fechadoEm || ''),
-    observacao: String(raw?.observacao || ''),
+    closedByUid: raw?.closedByUid ? String(raw.closedByUid) : undefined,
   };
 }
 
@@ -143,8 +164,21 @@ export function App() {
   const [localMode, setLocalMode] = useState<boolean>(() =>
     loadLocalModeEnabled()
   );
+  const [showSheetsSetup, setShowSheetsSetup] = useState<boolean>(false);
 
-  const activeProfile: UserProfileRole = isJoseOnly ? 'jose' : 'gestao';
+  const [selectedProfile, setSelectedProfile] = useState<UserProfileRole>(
+    () => {
+      if (isJoseOnly) return 'jose';
+      return loadSavedProfileRole() || 'gestao';
+    }
+  );
+  const activeProfile: UserProfileRole = isJoseOnly ? 'jose' : selectedProfile;
+
+  const [savedConsultora, setSavedConsultora] = useState<string>(() =>
+    loadSavedConsultora()
+  );
+  const [selectedDate, setSelectedDate] = useState<string>(() => getTodayISO());
+  const [selectedConsultora, setSelectedConsultora] = useState<string>('Todas');
 
   const [mgmtToken, setMgmtToken] = useState<string | null>(() =>
     isJoseOnly ? null : loadStoredManagementToken()
@@ -157,7 +191,9 @@ export function App() {
     (loadCachedSnapshot().routeClients || []).map(sanitizeClient)
   );
   const [closedDays, setClosedDays] = useState<ClosedDayInfo[]>(() =>
-    (loadCachedSnapshot().closedDays || []).map(sanitizeClosedDay).filter((d) => Boolean(d.dataRota))
+    (loadCachedSnapshot().closedDays || [])
+      .map(sanitizeClosedDay)
+      .filter((d) => Boolean(d.dataRota))
   );
   const [pendingOps, setPendingOps] = useState<PendingOperation[]>(() =>
     loadPendingOps()
@@ -222,6 +258,20 @@ export function App() {
   useEffect(() => {
     savePendingOps(pendingOps);
   }, [pendingOps]);
+
+  const handleSaveConsultora = useCallback((name: string) => {
+    setSavedConsultora(name);
+    saveConsultoraName(name);
+  }, []);
+
+  const handleSwitchProfile = useCallback(
+    (role: UserProfileRole) => {
+      if (isJoseOnly) return;
+      setSelectedProfile(role);
+      saveProfileRole(role);
+    },
+    [isJoseOnly]
+  );
 
   const clearManagementSession = useCallback(() => {
     setMgmtToken(null);
@@ -425,25 +475,20 @@ export function App() {
     clearManagementSession();
   };
 
-  const handleConnectUrl = (url: string) => {
+  const handleConnectUrl = (url: string, remotePinClaimed: boolean) => {
     saveAppsScriptUrl(url);
     setLocalModeEnabled(false);
     setScriptUrl(url);
     setLocalMode(false);
+    setPinClaimed(remotePinClaimed);
+    setShowSheetsSetup(false);
     setSyncError(null);
   };
 
   const handleEnableLocalMode = () => {
     setLocalModeEnabled(true);
     setLocalMode(true);
-  };
-
-  const handleDisconnectUrl = () => {
-    saveAppsScriptUrl('');
-    setLocalModeEnabled(false);
-    setScriptUrl('');
-    setLocalMode(false);
-    clearManagementSession();
+    setShowSheetsSetup(false);
   };
 
   const handleAddEntry = async (payload: NewRouteEntryPayload) => {
@@ -451,7 +496,9 @@ export function App() {
       {
         ...payload,
         id: generateEntryId(),
+        createdByUid: deviceId,
         criadoEm: new Date().toISOString(),
+        hasPendingWrites: isConnectedMode && !isOnline,
       },
       0
     );
@@ -463,7 +510,11 @@ export function App() {
     const op: PendingOperation = {
       opId: generateOpId(),
       action: 'addEntry',
-      entry: newEntry,
+      entry: {
+        ...payload,
+        id: newEntry.id,
+        criadoEm: newEntry.criadoEm,
+      },
     };
 
     if (!isOnline) {
@@ -477,13 +528,20 @@ export function App() {
         role: activeProfile,
         deviceId,
         token: activeProfile === 'gestao' ? mgmtToken : undefined,
-        entry: newEntry,
+        entry: op.entry,
       });
       setSyncError(null);
       void performSync(true);
     } catch (err) {
       setSyncError(
-        err instanceof Error ? err.message : 'Erro ao enviar lançamento para a planilha.'
+        err instanceof Error
+          ? err.message
+          : 'Erro ao enviar lançamento para a planilha.'
+      );
+      setEntries((prev) =>
+        prev.map((item) =>
+          item.id === newEntry.id ? { ...item, hasPendingWrites: true } : item
+        )
       );
       setPendingOps((prev) => [...prev, op]);
     }
@@ -522,17 +580,26 @@ export function App() {
     }
   };
 
-  // Compatível com ambas as assinaturas que GestorView pode chamar
   const handleAddRouteClients = async (
-    newClientsOrUpdated: RouteClientItem[],
-    dataRotaParam?: string,
-    consultoraParam?: string
+    clients: Array<{ codigoCliente: string; nomeCliente: string }>,
+    dataRota: string,
+    consultora: string
   ) => {
-    const sanitized = (newClientsOrUpdated || []).map(sanitizeClient);
-    setRouteClients((prev) => {
-      if (sanitized.length >= prev.length) return sanitized;
-      return [...prev, ...sanitized];
-    });
+    const ts = Date.now();
+    const newItems: RouteClientItem[] = clients.map((c, idx) =>
+      sanitizeClient(
+        {
+          id: `cli-${ts}-${idx}`,
+          dataRota,
+          consultora,
+          codigoCliente: c.codigoCliente,
+          nomeCliente: c.nomeCliente,
+          createdByUid: deviceId,
+        },
+        idx
+      )
+    );
+    setRouteClients((prev) => [...prev, ...newItems]);
 
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
@@ -542,9 +609,9 @@ export function App() {
         role: 'gestao',
         deviceId,
         token: mgmtToken,
-        dataRota: dataRotaParam || getTodayISO(),
-        consultora: consultoraParam || 'Jôse Barbosa',
-        clients: sanitized,
+        dataRota,
+        consultora,
+        clients,
       });
       setSyncError(null);
       void performSync(true);
@@ -555,50 +622,82 @@ export function App() {
     }
   };
 
-  const handleToggleDayClosure = async (
-    date: string,
-    close: boolean,
-    observacao?: string
-  ) => {
-    if (close) {
-      const info: ClosedDayInfo = {
-        dataRota: date,
-        fechadoPor: 'Gestão',
-        fechadoEm: new Date().toISOString(),
-        observacao: observacao || '',
-      };
-      setClosedDays((prev) => [
-        ...prev.filter((d) => d.dataRota !== date),
-        info,
-      ]);
-    } else {
-      setClosedDays((prev) => prev.filter((d) => d.dataRota !== date));
-    }
+  const handleDeleteRouteClient = async (id: string) => {
+    setRouteClients((prev) => prev.filter((c) => c.id !== id));
 
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
     try {
       await callAppsScript(scriptUrl, {
-        action: close ? 'closeDay' : 'reopenDay',
+        action: 'deleteRouteClient',
         role: 'gestao',
         deviceId,
         token: mgmtToken,
-        dataRota: date,
-        observacao: observacao || '',
+        id,
       });
       setSyncError(null);
       void performSync(true);
     } catch (err) {
       setSyncError(
-        err instanceof Error ? err.message : 'Erro ao alterar fechamento do dia.'
+        err instanceof Error ? err.message : 'Erro ao remover cliente da rota.'
       );
     }
   };
 
-  const handleChangePin = async (currentPin: string, newPin: string) => {
+  const handleCloseDay = async (dataRota: string) => {
+    const info: ClosedDayInfo = {
+      dataRota,
+      fechadoEm: new Date().toISOString(),
+      closedByUid: deviceId,
+    };
+    setClosedDays((prev) => [
+      ...prev.filter((d) => d.dataRota !== dataRota),
+      info,
+    ]);
+
+    if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
+
+    try {
+      await callAppsScript(scriptUrl, {
+        action: 'closeDay',
+        role: 'gestao',
+        deviceId,
+        token: mgmtToken,
+        dataRota,
+      });
+      setSyncError(null);
+      void performSync(true);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Erro ao fechar o dia.'
+      );
+    }
+  };
+
+  const handleReopenDay = async (dataRota: string) => {
+    setClosedDays((prev) => prev.filter((d) => d.dataRota !== dataRota));
+
+    if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
+
+    try {
+      await callAppsScript(scriptUrl, {
+        action: 'reopenDay',
+        role: 'gestao',
+        deviceId,
+        token: mgmtToken,
+        dataRota,
+      });
+      setSyncError(null);
+      void performSync(true);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Erro ao reabrir o dia.'
+      );
+    }
+  };
+
+  const handleUpdateGestaoPin = async (newPin: string) => {
     if (!isConnectedMode || !scriptUrl || !mgmtToken) {
-      const ok = await claimOrVerifyLocalOnlyPin(currentPin);
-      if (!ok) throw new Error('PIN atual incorreto.');
       await updateLocalOnlyPin(newPin);
       return;
     }
@@ -608,23 +707,149 @@ export function App() {
       role: 'gestao',
       deviceId,
       token: mgmtToken,
-      currentPin,
       newPin,
     });
   };
 
-  const todayISO = getTodayISO();
-  const isTodayClosed = useMemo(
-    () => closedDays.some((d) => d.dataRota === todayISO),
-    [closedDays, todayISO]
+  const handleSeedSampleData = async () => {
+    const today = getTodayISO();
+    const samples: RouteEntry[] = [
+      sanitizeEntry(
+        {
+          id: `seed-${Date.now()}-0`,
+          dataRota: today,
+          consultora: DEFAULT_CONSULTORA_NAME,
+          codigoCliente: '1042',
+          duplicata: '01/02',
+          nomeCliente: 'Salão Beleza Pura Ltda',
+          pagoPorTerceiro: false,
+          nomePagador: '',
+          tipoRecebimento: 'Nota já Vendida',
+          situacaoTitulo: 'Quitando Tudo',
+          formaPagamento: 'Dinheiro',
+          valor: 245.5,
+          observacao: 'Quitação da parcela 01/02 em espécie.',
+          createdByUid: deviceId,
+          criadoEm: new Date().toISOString(),
+        },
+        0
+      ),
+      sanitizeEntry(
+        {
+          id: `seed-${Date.now()}-1`,
+          dataRota: today,
+          consultora: DEFAULT_CONSULTORA_NAME,
+          codigoCliente: '1089',
+          duplicata: '02/03',
+          nomeCliente: 'Maria Aparecida Ferreira',
+          pagoPorTerceiro: true,
+          nomePagador: 'João Carlos Ferreira (Esposo)',
+          tipoRecebimento: 'Nota já Vendida',
+          situacaoTitulo: 'Haver',
+          formaPagamento: 'PIX',
+          valor: 180.0,
+          observacao:
+            'PIX enviado da conta do esposo; abatimento parcial (Haver).',
+          createdByUid: deviceId,
+          criadoEm: new Date().toISOString(),
+        },
+        1
+      ),
+      sanitizeEntry(
+        {
+          id: `seed-${Date.now()}-2`,
+          dataRota: today,
+          consultora: DEFAULT_CONSULTORA_NAME,
+          codigoCliente: '1124',
+          duplicata: '01/01',
+          nomeCliente: 'Camila Mendes Studio Hair',
+          pagoPorTerceiro: false,
+          nomePagador: '',
+          tipoRecebimento: 'Venda Feita no Dia',
+          situacaoTitulo: 'Quitando Tudo',
+          formaPagamento: 'Cartão de Crédito',
+          valor: 365.9,
+          observacao: '',
+          createdByUid: deviceId,
+          criadoEm: new Date().toISOString(),
+        },
+        2
+      ),
+    ];
+
+    setEntries((prev) => [...samples, ...prev]);
+
+    if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
+
+    try {
+      await callAppsScript(scriptUrl, {
+        action: 'seedSamples',
+        role: 'gestao',
+        deviceId,
+        token: mgmtToken,
+      });
+      setSyncError(null);
+      void performSync(true);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao carregar exemplos na planilha.'
+      );
+    }
+  };
+
+  const handleClearDayEntries = async (dataRota: string) => {
+    setEntries((prev) => prev.filter((e) => e.dataRota !== dataRota));
+
+    if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
+
+    try {
+      await callAppsScript(scriptUrl, {
+        action: 'clearDayEntries',
+        role: 'gestao',
+        deviceId,
+        token: mgmtToken,
+        dataRota,
+      });
+      setSyncError(null);
+      void performSync(true);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao limpar lançamentos do dia.'
+      );
+    }
+  };
+
+  const pendingEntryIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const op of pendingOps) {
+      if (op.action === 'addEntry') {
+        ids.add(op.entry.id);
+      }
+    }
+    return ids;
+  }, [pendingOps]);
+
+  const displayEntries = useMemo(
+    () =>
+      entries.map((e) =>
+        pendingEntryIds.has(e.id) ? { ...e, hasPendingWrites: true } : e
+      ),
+    [entries, pendingEntryIds]
   );
 
-  if (isSetupRequired) {
+  if (isSetupRequired || showSheetsSetup) {
     return (
       <SheetsSetupCard
         initialUrl={scriptUrl}
-        onConnect={handleConnectUrl}
+        onConnectUrl={handleConnectUrl}
         onUseLocalMode={handleEnableLocalMode}
+        onCancel={
+          showSheetsSetup ? () => setShowSheetsSetup(false) : undefined
+        }
       />
     );
   }
@@ -700,10 +925,20 @@ export function App() {
             <button
               type="submit"
               disabled={pinSubmitting}
-              className="w-full py-3 rounded-xl bg-slate-950 text-white text-sm font-bold hover:bg-slate-800 disabled:opacity-50 transition-colors"
+              className="w-full py-3 rounded-xl bg-slate-950 text-white text-sm font-bold hover:bg-slate-800 disabled:opacity-50 transition-colors cursor-pointer"
             >
               {pinSubmitting ? 'Validando...' : 'Entrar no Painel Gestão'}
             </button>
+
+            {!isJoseOnly && (
+              <button
+                type="button"
+                onClick={() => handleSwitchProfile('jose')}
+                className="w-full py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 underline cursor-pointer"
+              >
+                Abrir modo Consultora (Jôse) sem PIN
+              </button>
+            )}
           </form>
         </div>
       </div>
@@ -718,18 +953,43 @@ export function App() {
             <span className="font-extrabold text-sm sm:text-base tracking-tight truncate">
               Idnari &amp; JMF
             </span>
-            <span
-              className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                activeProfile === 'jose'
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                  : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-              }`}
-            >
-              {activeProfile === 'jose' ? 'Jôse Barbosa' : 'Gestão'}
-            </span>
+            {!isJoseOnly ? (
+              <div className="inline-flex items-center rounded-lg bg-slate-800 p-0.5 border border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchProfile('jose')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    activeProfile === 'jose'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <User className="w-3.5 h-3.5" />
+                  <span>Consultora</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchProfile('gestao')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                    activeProfile === 'gestao'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Gestão</span>
+                </button>
+              </div>
+            ) : (
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                Jôse Barbosa
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
+            <PWAInstallButton />
+
             {isConnectedMode ? (
               <button
                 type="button"
@@ -739,10 +999,10 @@ export function App() {
                   syncError
                     ? `Erro: ${syncError}`
                     : lastSyncAt
-                    ? `Sincronizado às ${lastSyncAt}`
-                    : 'Sincronizar agora'
+                      ? `Sincronizado às ${lastSyncAt}`
+                      : 'Sincronizar agora'
                 }
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
               >
                 {!isOnline ? (
                   <>
@@ -776,15 +1036,17 @@ export function App() {
                 type="button"
                 onClick={handleLockManagement}
                 title="Bloquear painel da Gestão"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-amber-300"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-amber-300 cursor-pointer"
               >
                 <Lock className="w-3.5 h-3.5" />
-                <span>Sair / Bloquear</span>
+                <span className="hidden sm:inline">Bloquear</span>
               </button>
             )}
           </div>
         </div>
       </header>
+
+      <OfflineIndicator pendingCount={pendingOps.length} />
 
       {syncError && (
         <div className="no-print bg-rose-600 text-white text-xs font-medium px-4 py-2 text-center">
@@ -795,27 +1057,38 @@ export function App() {
       <main className="flex-1">
         {activeProfile === 'jose' ? (
           <ConsultoraView
-            entries={entries}
+            entries={displayEntries}
             routeClients={routeClients}
-            isTodayClosed={isTodayClosed}
-            pendingCount={pendingOps.length}
+            closedDays={closedDays}
+            savedConsultora={savedConsultora}
+            currentUserUid={deviceId}
+            isAdmin={!isJoseOnly && Boolean(mgmtToken)}
+            onSaveConsultora={handleSaveConsultora}
             onAddEntry={handleAddEntry}
             onDeleteEntry={handleDeleteEntry}
           />
         ) : (
           <GestorView
-            entries={entries}
+            entries={displayEntries}
             routeClients={routeClients}
             closedDays={closedDays}
-            scriptUrl={scriptUrl}
-            isConnectedMode={isConnectedMode}
-            onAddEntry={handleAddEntry}
+            selectedDate={selectedDate}
+            onChangeDate={setSelectedDate}
+            selectedConsultora={selectedConsultora}
+            onChangeConsultora={setSelectedConsultora}
+            onRefresh={() => void performSync(false)}
             onDeleteEntry={handleDeleteEntry}
+            onAddEntry={handleAddEntry}
             onAddRouteClients={handleAddRouteClients}
-            onSaveRouteClients={handleAddRouteClients}
-            onToggleDayClosure={handleToggleDayClosure}
-            onChangePin={handleChangePin}
-            onDisconnectUrl={handleDisconnectUrl}
+            onDeleteRouteClient={handleDeleteRouteClient}
+            onCloseDay={handleCloseDay}
+            onReopenDay={handleReopenDay}
+            onUpdateGestaoPin={handleUpdateGestaoPin}
+            onSeedSampleData={handleSeedSampleData}
+            onClearDayEntries={handleClearDayEntries}
+            scriptUrl={scriptUrl}
+            isLocalOnly={!isConnectedMode}
+            onOpenSheetsSetup={() => setShowSheetsSetup(true)}
           />
         )}
       </main>
