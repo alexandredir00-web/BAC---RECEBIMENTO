@@ -103,8 +103,8 @@ export function App() {
     loadLocalModeEnabled()
   );
 
-  // APK / Link da Jôse = consultora | PC / Notebook = gestao
-  const activeProfile: UserProfileRole = isJoseOnly ? 'consultora' : 'gestao';
+  // APK / Link da Jôse = jose | PC / Notebook = gestao
+  const activeProfile: UserProfileRole = isJoseOnly ? 'jose' : 'gestao';
 
   const [mgmtToken, setMgmtToken] = useState<string | null>(() =>
     isJoseOnly ? null : loadStoredManagementToken()
@@ -170,12 +170,9 @@ export function App() {
           setPinClaimed(res.pinClaimed);
         }
       })
-      .catch(() => {
-        // Ignora erro silencioso de ping
-      });
+      .catch(() => {});
   }, [isJoseOnly, isConnectedMode, scriptUrl, isOnline]);
 
-  // Persist snapshot cache
   useEffect(() => {
     saveCachedSnapshot({
       entries,
@@ -185,7 +182,6 @@ export function App() {
     });
   }, [entries, routeClients, closedDays, pinClaimed]);
 
-  // Persist pending offline ops
   useEffect(() => {
     savePendingOps(pendingOps);
   }, [pendingOps]);
@@ -195,9 +191,7 @@ export function App() {
     try {
       sessionStorage.removeItem(MANAGEMENT_TOKEN_KEY);
       sessionStorage.removeItem(MANAGEMENT_EXPIRES_KEY);
-    } catch {
-      // Ignore
-    }
+    } catch {}
   }, []);
 
   const persistManagementSession = useCallback(
@@ -207,14 +201,12 @@ export function App() {
         sessionStorage.setItem(MANAGEMENT_TOKEN_KEY, token);
         const expiry = Date.now() + (expiresInMs || 8 * 60 * 60 * 1000);
         sessionStorage.setItem(MANAGEMENT_EXPIRES_KEY, String(expiry));
-      } catch {
-        // Ignore
-      }
+      } catch {}
     },
     []
   );
 
-  // Sincronização completa: envia pendentes e puxa dados atuais da planilha
+  // Sincronização completa
   const performSync = useCallback(
     async (silent = false) => {
       if (!isConnectedMode || !scriptUrl) return;
@@ -251,28 +243,16 @@ export function App() {
           setPendingOps(queue);
         }
 
-        // O Code.gs espera role: 'jose' para consultora e 'gestao' para gestão
-        const backendRole = activeProfile === 'consultora' ? 'jose' : 'gestao';
         const snapshot = await syncWithAppsScript(
           scriptUrl,
-          backendRole as UserProfileRole,
+          activeProfile,
           deviceId,
           mgmtToken
         );
 
         setEntries(snapshot.entries || []);
         setRouteClients(snapshot.routeClients || []);
-        // Normaliza closedDays caso o backend retorne { dataRota } em vez de { data }
-        const normalizedClosedDays: ClosedDayInfo[] = (
-          snapshot.closedDays || []
-        ).map((item: any) => ({
-          data: item.data || item.dataRota || '',
-          fechadoPor: item.fechadoPor || 'Gestão',
-          fechadoEm: item.fechadoEm || '',
-          observacao: item.observacao || '',
-        }));
-        setClosedDays(normalizedClosedDays);
-
+        setClosedDays(snapshot.closedDays || []);
         if (typeof snapshot.pinClaimed === 'boolean') {
           setPinClaimed(snapshot.pinClaimed);
         }
@@ -310,14 +290,12 @@ export function App() {
     ]
   );
 
-  // Sync on login / connection / reconnection
   useEffect(() => {
     if (!isConnectedMode) return;
     if (activeProfile === 'gestao' && !mgmtToken) return;
     void performSync(false);
   }, [isConnectedMode, activeProfile, mgmtToken, isOnline, performSync]);
 
-  // Background polling every 12 seconds
   useEffect(() => {
     if (!isConnectedMode) return;
     if (activeProfile === 'gestao' && !mgmtToken) return;
@@ -428,7 +406,6 @@ export function App() {
     clearManagementSession();
   };
 
-  // Adicionar Lançamento (Garante todas as chaves esperadas pelo Code.gs)
   const handleAddEntry = async (payload: NewRouteEntryPayload) => {
     const newEntry: RouteEntry = {
       ...payload,
@@ -440,23 +417,10 @@ export function App() {
 
     if (!isConnectedMode || !scriptUrl) return;
 
-    const entryForSheets = {
-      ...newEntry,
-      nomeCliente: (newEntry as any).nomeCliente || (newEntry as any).cliente || '',
-      codigoCliente: (newEntry as any).codigoCliente || '',
-      duplicata: (newEntry as any).duplicata || '',
-      pagoPorTerceiro: Boolean((newEntry as any).pagoPorTerceiro),
-      nomePagador: (newEntry as any).nomePagador || '',
-      tipoRecebimento:
-        (newEntry as any).tipoRecebimento || 'Nota já Vendida',
-      situacaoTitulo:
-        (newEntry as any).situacaoTitulo || 'Quitando Tudo',
-    };
-
     const op: PendingOperation = {
       opId: generateOpId(),
       action: 'addEntry',
-      entry: entryForSheets as any,
+      entry: newEntry,
     };
 
     if (!isOnline) {
@@ -467,10 +431,10 @@ export function App() {
     try {
       await callAppsScript(scriptUrl, {
         action: 'addEntry',
-        role: activeProfile === 'consultora' ? 'jose' : 'gestao',
+        role: activeProfile,
         deviceId,
         token: activeProfile === 'gestao' ? mgmtToken : undefined,
-        entry: entryForSheets,
+        entry: newEntry,
       });
       setSyncError(null);
       void performSync(true);
@@ -482,7 +446,6 @@ export function App() {
     }
   };
 
-  // Excluir Lançamento
   const handleDeleteEntry = async (id: string) => {
     setEntries((prev) => prev.filter((item) => item.id !== id));
 
@@ -502,7 +465,7 @@ export function App() {
     try {
       await callAppsScript(scriptUrl, {
         action: 'deleteEntry',
-        role: activeProfile === 'consultora' ? 'jose' : 'gestao',
+        role: activeProfile,
         deviceId,
         token: activeProfile === 'gestao' ? mgmtToken : undefined,
         id,
@@ -516,25 +479,19 @@ export function App() {
     }
   };
 
-  // Salvar Clientes da Rota (Gestão)
   const handleSaveRouteClients = async (updatedClients: RouteClientItem[]) => {
     setRouteClients(updatedClients);
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
     try {
-      const formattedClients = updatedClients.map((c: any) => ({
-        codigoCliente: c.codigoCliente || '',
-        nomeCliente: c.nomeCliente || c.cliente || '',
-      }));
-
       await callAppsScript(scriptUrl, {
         action: 'addRouteClients',
         role: 'gestao',
         deviceId,
         token: mgmtToken,
         dataRota: getTodayISO(),
-        consultora: 'JÔSE BARBOSA',
-        clients: formattedClients,
+        consultora: 'Jôse Barbosa',
+        clients: updatedClients,
       });
       setSyncError(null);
       void performSync(true);
@@ -545,7 +502,6 @@ export function App() {
     }
   };
 
-  // Fechar / Reabrir Dia (Gestão)
   const handleToggleDayClosure = async (
     date: string,
     close: boolean,
@@ -553,17 +509,17 @@ export function App() {
   ) => {
     if (close) {
       const info: ClosedDayInfo = {
-        data: date,
+        dataRota: date,
         fechadoPor: 'Gestão',
         fechadoEm: new Date().toISOString(),
         observacao,
       };
       setClosedDays((prev) => [
-        ...prev.filter((d) => d.data !== date),
+        ...prev.filter((d) => d.dataRota !== date),
         info,
       ]);
     } else {
-      setClosedDays((prev) => prev.filter((d) => d.data !== date));
+      setClosedDays((prev) => prev.filter((d) => d.dataRota !== date));
     }
 
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
@@ -586,7 +542,6 @@ export function App() {
     }
   };
 
-  // Alterar PIN da Gestão
   const handleChangePin = async (currentPin: string, newPin: string) => {
     if (!isConnectedMode || !scriptUrl || !mgmtToken) {
       const ok = await claimOrVerifyLocalOnlyPin(currentPin);
@@ -595,9 +550,7 @@ export function App() {
       return;
     }
 
-    await callAppsScript<{
-      ok: boolean;
-    }>(scriptUrl, {
+    await callAppsScript<{ ok: boolean }>(scriptUrl, {
       action: 'changeGestaoPin',
       role: 'gestao',
       deviceId,
@@ -609,7 +562,7 @@ export function App() {
 
   const todayISO = getTodayISO();
   const isTodayClosed = useMemo(
-    () => closedDays.some((d) => d.data === todayISO),
+    () => closedDays.some((d) => d.dataRota === todayISO),
     [closedDays, todayISO]
   );
 
@@ -707,7 +660,6 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col">
-      {/* Top Status Bar */}
       <header className="no-print sticky top-0 z-30 bg-slate-900 text-white border-b border-slate-800">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -716,12 +668,12 @@ export function App() {
             </span>
             <span
               className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                activeProfile === 'consultora'
+                activeProfile === 'jose'
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                   : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
               }`}
             >
-              {activeProfile === 'consultora' ? 'Jôse Barbosa' : 'Gestão'}
+              {activeProfile === 'jose' ? 'Jôse Barbosa' : 'Gestão'}
             </span>
           </div>
 
@@ -789,7 +741,7 @@ export function App() {
       )}
 
       <main className="flex-1">
-        {activeProfile === 'consultora' ? (
+        {activeProfile === 'jose' ? (
           <ConsultoraView
             entries={entries}
             routeClients={routeClients}
