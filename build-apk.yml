@@ -1,0 +1,80 @@
+name: Gerar APK Rota Jose
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar codigo do repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configurar Java 17 (Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Instalar dependencias do projeto
+        run: npm install --legacy-peer-deps
+
+      - name: Compilar aplicacao web (Vite)
+        run: npm run build
+
+      - name: Instalar Capacitor Android
+        run: |
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 --legacy-peer-deps
+
+      - name: Configurar Capacitor exclusivo para Jose
+        run: |
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.idnarijmf.rotajose",
+            "appName": "Rota Jose - Idnari & JMF",
+            "webDir": "dist",
+            "server": {
+              "androidScheme": "https"
+            }
+          }
+          EOF
+
+      - name: Forcar abertura direta no perfil Jose no APK
+        run: |
+          node -e '
+            const fs = require("fs");
+            const indexPath = "dist/index.html";
+            if (fs.existsSync(indexPath)) {
+              let html = fs.readFileSync(indexPath, "utf8");
+              const script = "<script>try{localStorage.setItem(\"idnari_jmf_jose_only_mode_v1\",\"true\");localStorage.setItem(\"idnari_jmf_active_profile_v1\",\"consultora\");}catch(e){}</script>";
+              html = html.replace("<head>", "<head>" + script);
+              fs.writeFileSync(indexPath, html, "utf8");
+            }
+          '
+
+      - name: Adicionar plataforma Android e sincronizar arquivos
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: Compilar APK Debug instalavel
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Publicar APK para download no GitHub Actions
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rota-Jose-Idnari-JMF-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
