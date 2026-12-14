@@ -103,7 +103,7 @@ export function App() {
     loadLocalModeEnabled()
   );
 
-  // Separação direta por finalidade: APK/Link da Jôse = consultora | PC/Notebook = gestao
+  // APK / Link da Jôse = consultora | PC / Notebook = gestao
   const activeProfile: UserProfileRole = isJoseOnly ? 'consultora' : 'gestao';
 
   const [mgmtToken, setMgmtToken] = useState<string | null>(() =>
@@ -214,7 +214,7 @@ export function App() {
     []
   );
 
-  // Full synchronization: flush pending queue first, then fetch latest snapshot
+  // Sincronização completa: envia pendentes e puxa dados atuais da planilha
   const performSync = useCallback(
     async (silent = false) => {
       if (!isConnectedMode || !scriptUrl) return;
@@ -251,16 +251,28 @@ export function App() {
           setPendingOps(queue);
         }
 
+        // O Code.gs espera role: 'jose' para consultora e 'gestao' para gestão
+        const backendRole = activeProfile === 'consultora' ? 'jose' : 'gestao';
         const snapshot = await syncWithAppsScript(
           scriptUrl,
-          activeProfile,
+          backendRole as UserProfileRole,
           deviceId,
           mgmtToken
         );
 
         setEntries(snapshot.entries || []);
         setRouteClients(snapshot.routeClients || []);
-        setClosedDays(snapshot.closedDays || []);
+        // Normaliza closedDays caso o backend retorne { dataRota } em vez de { data }
+        const normalizedClosedDays: ClosedDayInfo[] = (
+          snapshot.closedDays || []
+        ).map((item: any) => ({
+          data: item.data || item.dataRota || '',
+          fechadoPor: item.fechadoPor || 'Gestão',
+          fechadoEm: item.fechadoEm || '',
+          observacao: item.observacao || '',
+        }));
+        setClosedDays(normalizedClosedDays);
+
         if (typeof snapshot.pinClaimed === 'boolean') {
           setPinClaimed(snapshot.pinClaimed);
         }
@@ -416,7 +428,7 @@ export function App() {
     clearManagementSession();
   };
 
-  // Add Entry
+  // Adicionar Lançamento (Garante todas as chaves esperadas pelo Code.gs)
   const handleAddEntry = async (payload: NewRouteEntryPayload) => {
     const newEntry: RouteEntry = {
       ...payload,
@@ -428,14 +440,23 @@ export function App() {
 
     if (!isConnectedMode || !scriptUrl) return;
 
+    const entryForSheets = {
+      ...newEntry,
+      nomeCliente: (newEntry as any).nomeCliente || (newEntry as any).cliente || '',
+      codigoCliente: (newEntry as any).codigoCliente || '',
+      duplicata: (newEntry as any).duplicata || '',
+      pagoPorTerceiro: Boolean((newEntry as any).pagoPorTerceiro),
+      nomePagador: (newEntry as any).nomePagador || '',
+      tipoRecebimento:
+        (newEntry as any).tipoRecebimento || 'Nota já Vendida',
+      situacaoTitulo:
+        (newEntry as any).situacaoTitulo || 'Quitando Tudo',
+    };
+
     const op: PendingOperation = {
       opId: generateOpId(),
       action: 'addEntry',
-      entry: {
-        ...payload,
-        id: newEntry.id,
-        criadoEm: newEntry.criadoEm,
-      },
+      entry: entryForSheets as any,
     };
 
     if (!isOnline) {
@@ -446,18 +467,22 @@ export function App() {
     try {
       await callAppsScript(scriptUrl, {
         action: 'addEntry',
-        role: activeProfile,
+        role: activeProfile === 'consultora' ? 'jose' : 'gestao',
         deviceId,
         token: activeProfile === 'gestao' ? mgmtToken : undefined,
-        entry: op.entry,
+        entry: entryForSheets,
       });
+      setSyncError(null);
       void performSync(true);
-    } catch {
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Erro ao enviar lançamento para a planilha.'
+      );
       setPendingOps((prev) => [...prev, op]);
     }
   };
 
-  // Delete Entry
+  // Excluir Lançamento
   const handleDeleteEntry = async (id: string) => {
     setEntries((prev) => prev.filter((item) => item.id !== id));
 
@@ -477,35 +502,50 @@ export function App() {
     try {
       await callAppsScript(scriptUrl, {
         action: 'deleteEntry',
-        role: activeProfile,
+        role: activeProfile === 'consultora' ? 'jose' : 'gestao',
         deviceId,
         token: activeProfile === 'gestao' ? mgmtToken : undefined,
         id,
       });
       void performSync(true);
-    } catch {
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Erro ao excluir lançamento.'
+      );
       setPendingOps((prev) => [...prev, op]);
     }
   };
 
-  // Save Route Clients (Gestão only)
+  // Salvar Clientes da Rota (Gestão)
   const handleSaveRouteClients = async (updatedClients: RouteClientItem[]) => {
     setRouteClients(updatedClients);
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
-    await callAppsScript(scriptUrl, {
-      action: 'addRouteClients',
-      role: 'gestao',
-      deviceId,
-      token: mgmtToken,
-      dataRota: getTodayISO(),
-      consultora: 'JÔSE BARBOSA',
-      clients: updatedClients,
-    });
-    void performSync(true);
+    try {
+      const formattedClients = updatedClients.map((c: any) => ({
+        codigoCliente: c.codigoCliente || '',
+        nomeCliente: c.nomeCliente || c.cliente || '',
+      }));
+
+      await callAppsScript(scriptUrl, {
+        action: 'addRouteClients',
+        role: 'gestao',
+        deviceId,
+        token: mgmtToken,
+        dataRota: getTodayISO(),
+        consultora: 'JÔSE BARBOSA',
+        clients: formattedClients,
+      });
+      setSyncError(null);
+      void performSync(true);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Erro ao salvar clientes da rota.'
+      );
+    }
   };
 
-  // Close / Reopen Day (Gestão only)
+  // Fechar / Reabrir Dia (Gestão)
   const handleToggleDayClosure = async (
     date: string,
     close: boolean,
@@ -528,18 +568,25 @@ export function App() {
 
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
-    await callAppsScript(scriptUrl, {
-      action: close ? 'closeDay' : 'reopenDay',
-      role: 'gestao',
-      deviceId,
-      token: mgmtToken,
-      dataRota: date,
-      observacao: observacao || '',
-    });
-    void performSync(true);
+    try {
+      await callAppsScript(scriptUrl, {
+        action: close ? 'closeDay' : 'reopenDay',
+        role: 'gestao',
+        deviceId,
+        token: mgmtToken,
+        dataRota: date,
+        observacao: observacao || '',
+      });
+      setSyncError(null);
+      void performSync(true);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : 'Erro ao alterar fechamento do dia.'
+      );
+    }
   };
 
-  // Change Management PIN (Gestão only)
+  // Alterar PIN da Gestão
   const handleChangePin = async (currentPin: string, newPin: string) => {
     if (!isConnectedMode || !scriptUrl || !mgmtToken) {
       const ok = await claimOrVerifyLocalOnlyPin(currentPin);
