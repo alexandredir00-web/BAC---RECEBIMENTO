@@ -7,7 +7,7 @@ import {
 } from '../types';
 
 const DEFAULT_APPS_SCRIPT_URL =
-  'https://google.com';
+  'https://script.google.com/macros/s/AKfycbxB5e3sZ5Ybf1jlNhhFIgWQkjKfrLgJnGUD9RcXz0UQ3J1U4CNHSBgxtfEeHfHkhguW/exec';
 
 const APPS_SCRIPT_URL_KEY = 'idnari_jmf_apps_script_url_v1';
 const LOCAL_MODE_KEY = 'idnari_jmf_local_mode_v1';
@@ -184,7 +184,6 @@ export function savePendingOps(ops: PendingOperation[]): void {
   }
 }
 
-// Local-only PIN helpers (only used if user tests without Apps Script)
 async function hashLocalPin(pin: string): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
     const data = new TextEncoder().encode(`idnari-jmf-local:${pin}`);
