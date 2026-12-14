@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#0a0a0a"/>
+  <rect x="28" y="28" width="456" height="456" rx="72" fill="none" stroke="#b58938" stroke-width="10"/>
+  <text x="256" y="232" text-anchor="middle" font-family="Georgia, serif" font-weight="700" font-size="108" fill="#b58938" letter-spacing="4">IDNARI</text>
+  <line x1="116" y1="268" x2="396" y2="268" stroke="#525252" stroke-width="4"/>
+  <text x="256" y="348" text-anchor="middle" font-family="Arial, sans-serif" font-weight="800" font-size="82" fill="#ffffff" letter-spacing="8">JMF</text>
+  <text x="256" y="396" text-anchor="middle" font-family="Arial, sans-serif" font-weight="600" font-size="28" fill="#a3a3a3" letter-spacing="6">COSMÉTICOS</text>
+</svg>
