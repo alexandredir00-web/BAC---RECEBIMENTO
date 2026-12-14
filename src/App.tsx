@@ -92,6 +92,47 @@ function loadStoredManagementToken(): string | null {
   }
 }
 
+// Sanitiza cada item vindo da planilha ou do cache para evitar "Cannot read properties of undefined (reading 'trim')"
+function sanitizeEntry(raw: Partial<RouteEntry>, idx: number): RouteEntry {
+  return {
+    id: String(raw?.id || `ent-${idx}`),
+    dataRota: String(raw?.dataRota || (raw as { data?: string })?.data || getTodayISO()),
+    empresa: raw?.empresa === 'JMF Cosméticos' ? 'JMF Cosméticos' : 'Idnari Cosméticos',
+    consultora: String(raw?.consultora || 'Jôse Barbosa'),
+    codigoCliente: String(raw?.codigoCliente || ''),
+    nomeCliente: String(raw?.nomeCliente || (raw as { cliente?: string })?.cliente || 'Cliente não informado'),
+    duplicata: String(raw?.duplicata || ''),
+    pagoPorTerceiro: Boolean(raw?.pagoPorTerceiro),
+    nomePagador: String(raw?.nomePagador || ''),
+    tipoRecebimento: raw?.tipoRecebimento === 'Venda Feita no Dia' ? 'Venda Feita no Dia' : 'Nota já Vendida',
+    situacaoTitulo: raw?.situacaoTitulo === 'Haver' ? 'Haver' : 'Quitando Tudo',
+    formaPagamento: (raw?.formaPagamento || 'Dinheiro') as RouteEntry['formaPagamento'],
+    valor: Number(raw?.valor) || 0,
+    observacoes: String(raw?.observacoes || ''),
+    criadoEm: String(raw?.criadoEm || new Date().toISOString()),
+  };
+}
+
+function sanitizeClient(raw: Partial<RouteClientItem>, idx: number): RouteClientItem {
+  return {
+    id: String(raw?.id || `cli-${idx}`),
+    dataRota: String(raw?.dataRota || ''),
+    consultora: String(raw?.consultora || 'Jôse Barbosa'),
+    codigoCliente: String(raw?.codigoCliente || ''),
+    nomeCliente: String(raw?.nomeCliente || (raw as { cliente?: string })?.cliente || ''),
+    status: raw?.status === 'Pago' ? 'Pago' : 'Pendente',
+  };
+}
+
+function sanitizeClosedDay(raw: Partial<ClosedDayInfo>): ClosedDayInfo {
+  return {
+    dataRota: String(raw?.dataRota || (raw as { data?: string })?.data || ''),
+    fechadoPor: String(raw?.fechadoPor || 'Gestão'),
+    fechadoEm: String(raw?.fechadoEm || ''),
+    observacao: String(raw?.observacao || ''),
+  };
+}
+
 export function App() {
   const isJoseOnly = useMemo(() => detectJoseOnlyMode(), []);
   const deviceId = useMemo(() => getOrCreateDeviceId(), []);
@@ -103,21 +144,20 @@ export function App() {
     loadLocalModeEnabled()
   );
 
-  // APK / Link da Jôse = jose | PC / Notebook = gestao
   const activeProfile: UserProfileRole = isJoseOnly ? 'jose' : 'gestao';
 
   const [mgmtToken, setMgmtToken] = useState<string | null>(() =>
     isJoseOnly ? null : loadStoredManagementToken()
   );
 
-  const [entries, setEntries] = useState<RouteEntry[]>(
-    () => loadCachedSnapshot().entries
+  const [entries, setEntries] = useState<RouteEntry[]>(() =>
+    (loadCachedSnapshot().entries || []).map(sanitizeEntry)
   );
-  const [routeClients, setRouteClients] = useState<RouteClientItem[]>(
-    () => loadCachedSnapshot().routeClients
+  const [routeClients, setRouteClients] = useState<RouteClientItem[]>(() =>
+    (loadCachedSnapshot().routeClients || []).map(sanitizeClient)
   );
-  const [closedDays, setClosedDays] = useState<ClosedDayInfo[]>(
-    () => loadCachedSnapshot().closedDays
+  const [closedDays, setClosedDays] = useState<ClosedDayInfo[]>(() =>
+    (loadCachedSnapshot().closedDays || []).map(sanitizeClosedDay).filter((d) => Boolean(d.dataRota))
   );
   const [pendingOps, setPendingOps] = useState<PendingOperation[]>(() =>
     loadPendingOps()
@@ -129,13 +169,11 @@ export function App() {
     return getLocalOnlyPinClaimed();
   });
 
-  // PIN unlock state
   const [pinInput, setPinInput] = useState<string>('');
   const [pinConfirmInput, setPinConfirmInput] = useState<string>('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinSubmitting, setPinSubmitting] = useState<boolean>(false);
 
-  // Sync status
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -159,7 +197,6 @@ export function App() {
     };
   }, []);
 
-  // Verifica status do PIN no servidor ao abrir no PC
   useEffect(() => {
     if (isJoseOnly || !isConnectedMode || !scriptUrl || !isOnline) return;
     callAppsScript<{ ok: boolean; pinClaimed?: boolean }>(scriptUrl, {
@@ -206,7 +243,6 @@ export function App() {
     []
   );
 
-  // Sincronização completa
   const performSync = useCallback(
     async (silent = false) => {
       if (!isConnectedMode || !scriptUrl) return;
@@ -250,9 +286,13 @@ export function App() {
           mgmtToken
         );
 
-        setEntries(snapshot.entries || []);
-        setRouteClients(snapshot.routeClients || []);
-        setClosedDays(snapshot.closedDays || []);
+        setEntries((snapshot.entries || []).map(sanitizeEntry));
+        setRouteClients((snapshot.routeClients || []).map(sanitizeClient));
+        setClosedDays(
+          (snapshot.closedDays || [])
+            .map(sanitizeClosedDay)
+            .filter((d) => Boolean(d.dataRota))
+        );
         if (typeof snapshot.pinClaimed === 'boolean') {
           setPinClaimed(snapshot.pinClaimed);
         }
@@ -407,11 +447,14 @@ export function App() {
   };
 
   const handleAddEntry = async (payload: NewRouteEntryPayload) => {
-    const newEntry: RouteEntry = {
-      ...payload,
-      id: generateEntryId(),
-      criadoEm: new Date().toISOString(),
-    };
+    const newEntry: RouteEntry = sanitizeEntry(
+      {
+        ...payload,
+        id: generateEntryId(),
+        criadoEm: new Date().toISOString(),
+      },
+      0
+    );
 
     setEntries((prev) => [newEntry, ...prev]);
 
@@ -479,8 +522,18 @@ export function App() {
     }
   };
 
-  const handleSaveRouteClients = async (updatedClients: RouteClientItem[]) => {
-    setRouteClients(updatedClients);
+  // Compatível com ambas as assinaturas que GestorView pode chamar
+  const handleAddRouteClients = async (
+    newClientsOrUpdated: RouteClientItem[],
+    dataRotaParam?: string,
+    consultoraParam?: string
+  ) => {
+    const sanitized = (newClientsOrUpdated || []).map(sanitizeClient);
+    setRouteClients((prev) => {
+      if (sanitized.length >= prev.length) return sanitized;
+      return [...prev, ...sanitized];
+    });
+
     if (!isConnectedMode || !scriptUrl || !mgmtToken) return;
 
     try {
@@ -489,9 +542,9 @@ export function App() {
         role: 'gestao',
         deviceId,
         token: mgmtToken,
-        dataRota: getTodayISO(),
-        consultora: 'Jôse Barbosa',
-        clients: updatedClients,
+        dataRota: dataRotaParam || getTodayISO(),
+        consultora: consultoraParam || 'Jôse Barbosa',
+        clients: sanitized,
       });
       setSyncError(null);
       void performSync(true);
@@ -512,7 +565,7 @@ export function App() {
         dataRota: date,
         fechadoPor: 'Gestão',
         fechadoEm: new Date().toISOString(),
-        observacao,
+        observacao: observacao || '',
       };
       setClosedDays((prev) => [
         ...prev.filter((d) => d.dataRota !== date),
@@ -576,7 +629,6 @@ export function App() {
     );
   }
 
-  // Tela exclusiva do PC / Notebook: pede o PIN da Gestão diretamente
   if (activeProfile === 'gestao' && !mgmtToken) {
     return (
       <div className="min-h-screen bg-slate-100 flex items-center justify-center p-4">
@@ -759,7 +811,8 @@ export function App() {
             isConnectedMode={isConnectedMode}
             onAddEntry={handleAddEntry}
             onDeleteEntry={handleDeleteEntry}
-            onSaveRouteClients={handleSaveRouteClients}
+            onAddRouteClients={handleAddRouteClients}
+            onSaveRouteClients={handleAddRouteClients}
             onToggleDayClosure={handleToggleDayClosure}
             onChangePin={handleChangePin}
             onDisconnectUrl={handleDisconnectUrl}
