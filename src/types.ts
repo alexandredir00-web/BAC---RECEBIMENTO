@@ -45,6 +45,7 @@ export interface RouteEntry {
   nomePagador: string; // Nome de quem efetivamente pagou (quando terceiro)
   tipoRecebimento: ReceiptOrigin;
   situacaoTitulo: SettlementStatus;
+  avaria?: boolean; // Título de avaria que não será faturado
   formaPagamento: PaymentMethod;
   valor: number;
   observacao: string;
@@ -62,6 +63,17 @@ export interface ClosedDayInfo {
   dataRota: string;
   fechadoEm: string;
   closedByUid?: string;
+}
+
+export interface SavedReportRecord {
+  id: string;
+  date1: string; // YYYY-MM-DD
+  date2: string; // YYYY-MM-DD (igual a date1 se relatório de 1 dia)
+  consultora: string;
+  entryCount: number;
+  totalAmount: number;
+  createdAt: string;
+  printedAt?: string;
 }
 
 export interface SimilarEntryMatch {

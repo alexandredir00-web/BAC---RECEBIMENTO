@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   RefreshCw,
   Printer,
@@ -16,6 +16,12 @@ import {
   Sparkles,
   Link2,
   Copy,
+  MessageCircle,
+  Archive,
+  Search,
+  CalendarRange,
+  BookmarkCheck,
+  X,
 } from 'lucide-react';
 import {
   ClosedDayInfo,
@@ -26,22 +32,29 @@ import {
   ReceiptOrigin,
   RouteClientItem,
   RouteEntry,
+  SavedReportRecord,
   SETTLEMENT_STATUSES,
   SettlementStatus,
   SimilarEntryMatch,
 } from '../types';
 import {
+  addDaysISO,
   DEFAULT_CONSULTORA_NAME,
+  deleteSavedReport,
   findSimilarEntries,
+  formatBRL,
   formatDateBR,
   getDateLockStatus,
   getTodayISO,
+  loadSavedReports,
   normalizeName,
   resolveClientCodeFromName,
+  upsertSavedReport,
 } from '../utils/storage';
 import { buildShareLinkForConsultora } from '../services/sheetsApi';
 import { A4ReportSheet } from './A4ReportSheet';
 import { DuplicateAlertModal } from './DuplicateAlertModal';
+import { ClientAutocompleteInput } from './ClientAutocompleteInput';
 
 interface GestorViewProps {
   entries: RouteEntry[];
@@ -117,14 +130,25 @@ export const GestorView: React.FC<GestorViewProps> = ({
   isLocalOnly,
   onOpenSheetsSetup,
 }) => {
+  // Report period: defaults to 2-day consolidation (firstDate + selectedDate)
+  const [reportMode, setReportMode] = useState<'2days' | '1day'>('2days');
+  const [firstDate, setFirstDate] = useState<string>(() =>
+    addDaysISO(selectedDate, -1)
+  );
+
   const [confirmClear, setConfirmClear] = useState(false);
   const [confirmReopen, setConfirmReopen] = useState(false);
   const [justRefreshed, setJustRefreshed] = useState(false);
   const [showRosterPanel, setShowRosterPanel] = useState(false);
   const [showPinPanel, setShowPinPanel] = useState(false);
   const [showLinkPanel, setShowLinkPanel] = useState(false);
+  const [showReportsArchivePanel, setShowReportsArchivePanel] = useState(false);
+  const [showEntryFormPanel, setShowEntryFormPanel] = useState(false);
+
   const [copiedJoseLink, setCopiedJoseLink] = useState(false);
+  const [copiedWhatsApp, setCopiedWhatsApp] = useState(false);
   const [bulkClientsText, setBulkClientsText] = useState('');
+  const [rosterSearch, setRosterSearch] = useState('');
   const [rosterConsultora, setRosterConsultora] = useState(
     DEFAULT_CONSULTORA_NAME
   );
@@ -132,28 +156,62 @@ export const GestorView: React.FC<GestorViewProps> = ({
   const [newPinInput, setNewPinInput] = useState('');
   const [pinNotice, setPinNotice] = useState('');
 
-  // Quick-launch form inside spreadsheet panel for any client
-  const [quickClient, setQuickClient] = useState<RouteClientItem | null>(null);
-  const [quickDuplicata, setQuickDuplicata] = useState('');
-  const [quickOrigin, setQuickOrigin] = useState<ReceiptOrigin | ''>('');
-  const [quickStatus, setQuickStatus] = useState<SettlementStatus | ''>('');
-  const [quickThirdParty, setQuickThirdParty] = useState<boolean | null>(null);
-  const [quickPayerName, setQuickPayerName] = useState('');
-  const [quickPayment, setQuickPayment] = useState<PaymentMethod | ''>('');
-  const [quickValor, setQuickValor] = useState('');
-  const [quickObs, setQuickObs] = useState('');
-  const [quickError, setQuickError] = useState('');
-  const [isQuickSubmitting, setIsQuickSubmitting] = useState(false);
-  const lastQuickSubmitRef = useRef<number>(0);
+  // Saved / Completed reports archive
+  const [savedReports, setSavedReports] = useState<SavedReportRecord[]>(() =>
+    loadSavedReports()
+  );
+  const [reportSearchQuery, setReportSearchQuery] = useState('');
+  const [reportSavedNotice, setReportSavedNotice] = useState('');
+
+  // Auto print prompt when 2 days are completed
+  const [dismissedPrintKeys, setDismissedPrintKeys] = useState<string[]>([]);
+  const [showAutoPrintModal, setShowAutoPrintModal] = useState(false);
+
+  // Entry form inside GestorView (supports both manual entry & quick client launch with autocomplete)
+  const [entryDate, setEntryDate] = useState<string>(selectedDate);
+  const [entryConsultora, setEntryConsultora] = useState<string>(
+    DEFAULT_CONSULTORA_NAME
+  );
+  const [entryClientName, setEntryClientName] = useState('');
+  const [entryClientCode, setEntryClientCode] = useState('');
+  const [entryCodeManual, setEntryCodeManual] = useState(false);
+  const [entryDuplicata, setEntryDuplicata] = useState('');
+  const [entryOrigin, setEntryOrigin] = useState<ReceiptOrigin | ''>('');
+  const [entryStatus, setEntryStatus] = useState<SettlementStatus | ''>('');
+  const [entryAvaria, setEntryAvaria] = useState<boolean>(false);
+  const [entryThirdParty, setEntryThirdParty] = useState<boolean | null>(null);
+  const [entryPayerName, setEntryPayerName] = useState('');
+  const [entryPayment, setEntryPayment] = useState<PaymentMethod | ''>('');
+  const [entryValor, setEntryValor] = useState('');
+  const [entryObs, setEntryObs] = useState('');
+  const [entryError, setEntryError] = useState('');
+  const [isEntrySubmitting, setIsEntrySubmitting] = useState(false);
+  const lastEntrySubmitRef = useRef<number>(0);
 
   const [pendingDuplicate, setPendingDuplicate] = useState<{
     payload: NewRouteEntryPayload;
     matches: SimilarEntryMatch[];
   } | null>(null);
 
+  useEffect(() => {
+    setEntryDate(selectedDate);
+  }, [selectedDate]);
+
+  const activeReportDates = useMemo(() => {
+    if (reportMode === '1day') {
+      return selectedDate ? [selectedDate] : [];
+    }
+    return Array.from(new Set([firstDate, selectedDate].filter(Boolean))).sort();
+  }, [reportMode, firstDate, selectedDate]);
+
   const dateLock = useMemo(
     () => getDateLockStatus(selectedDate, entries, closedDays),
     [selectedDate, entries, closedDays]
+  );
+
+  const entryDateLock = useMemo(
+    () => getDateLockStatus(entryDate, entries, closedDays),
+    [entryDate, entries, closedDays]
   );
 
   const consultoraOptions = useMemo(() => {
@@ -166,8 +224,9 @@ export const GestorView: React.FC<GestorViewProps> = ({
   }, [entries]);
 
   const filteredEntries = useMemo(() => {
+    const datesSet = new Set(activeReportDates);
     return entries.filter((entry) => {
-      if (selectedDate && entry.dataRota !== selectedDate) return false;
+      if (datesSet.size > 0 && !datesSet.has(entry.dataRota)) return false;
       if (
         selectedConsultora !== 'Todas' &&
         normalizeName(entry.consultora) !== normalizeName(selectedConsultora)
@@ -176,7 +235,46 @@ export const GestorView: React.FC<GestorViewProps> = ({
       }
       return true;
     });
-  }, [entries, selectedDate, selectedConsultora]);
+  }, [entries, activeReportDates, selectedConsultora]);
+
+  // Check if 2 days are completed (both distinct dates in 2-day mode have entries)
+  const twoDayProgress = useMemo(() => {
+    if (reportMode !== '2days' || activeReportDates.length < 2) {
+      return {
+        isTwoDayMode: false,
+        completedCount: filteredEntries.length > 0 ? 1 : 0,
+        isComplete: false,
+        pairKey: '',
+      };
+    }
+
+    const d1 = activeReportDates[0];
+    const d2 = activeReportDates[1];
+    const hasD1 = filteredEntries.some((e) => e.dataRota === d1);
+    const hasD2 = filteredEntries.some((e) => e.dataRota === d2);
+    const completedCount = (hasD1 ? 1 : 0) + (hasD2 ? 1 : 0);
+
+    return {
+      isTwoDayMode: true,
+      completedCount,
+      isComplete: hasD1 && hasD2,
+      pairKey: `${d1}|${d2}|${normalizeName(selectedConsultora)}`,
+    };
+  }, [reportMode, activeReportDates, filteredEntries, selectedConsultora]);
+
+  // Automatically prompt to print when 2 days are completed
+  useEffect(() => {
+    if (
+      twoDayProgress.isTwoDayMode &&
+      twoDayProgress.isComplete &&
+      twoDayProgress.pairKey &&
+      !dismissedPrintKeys.includes(twoDayProgress.pairKey)
+    ) {
+      setShowAutoPrintModal(true);
+    } else {
+      setShowAutoPrintModal(false);
+    }
+  }, [twoDayProgress, dismissedPrintKeys]);
 
   const hasCashEntries = useMemo(
     () => filteredEntries.some((e) => e.formaPagamento === 'Dinheiro'),
@@ -196,6 +294,23 @@ export const GestorView: React.FC<GestorViewProps> = ({
     });
   }, [routeClients, selectedDate, selectedConsultora]);
 
+  // Only show filtered roster clients (avoid rendering 502 items on screen unless searched)
+  const visibleRosterClients = useMemo(() => {
+    const q = rosterSearch.trim();
+    if (q.length >= 2) {
+      const qNorm = normalizeName(q);
+      const qRaw = q.toLowerCase();
+      return filteredRouteClients
+        .filter(
+          (c) =>
+            normalizeName(c.nomeCliente).includes(qNorm) ||
+            c.codigoCliente.toLowerCase().includes(qRaw)
+        )
+        .slice(0, 30);
+    }
+    return filteredRouteClients.slice(0, 12);
+  }, [filteredRouteClients, rosterSearch]);
+
   const paidNamesSet = useMemo(() => {
     const set = new Set<string>();
     for (const e of filteredEntries) {
@@ -204,6 +319,167 @@ export const GestorView: React.FC<GestorViewProps> = ({
     return set;
   }, [filteredEntries]);
 
+  // Build searchable catalog of completed/saved reports + historical route days
+  const searchableReports = useMemo(() => {
+    const map = new Map<
+      string,
+      SavedReportRecord & { source: 'saved' | 'history'; clientsText: string }
+    >();
+
+    const entriesByDate = new Map<string, RouteEntry[]>();
+    for (const e of entries) {
+      const list = entriesByDate.get(e.dataRota) || [];
+      list.push(e);
+      entriesByDate.set(e.dataRota, list);
+    }
+
+    for (const r of savedReports) {
+      const datesSet = new Set([r.date1, r.date2].filter(Boolean));
+      const matchingEntries = entries.filter((e) => datesSet.has(e.dataRota));
+      const clientsText = matchingEntries
+        .map((e) => `${e.codigoCliente} ${e.nomeCliente} ${e.duplicata}`)
+        .join(' ');
+      const key = `${r.date1}|${r.date2}|${normalizeName(r.consultora)}`;
+      map.set(key, { ...r, source: 'saved', clientsText });
+    }
+
+    // Also expose past closed or populated dates as quick-consultable reports
+    const allDates = Array.from(
+      new Set([
+        ...Array.from(entriesByDate.keys()),
+        ...closedDays.map((c) => c.dataRota),
+      ])
+    )
+      .filter(Boolean)
+      .sort()
+      .reverse();
+
+    for (const d of allDates) {
+      const list = entriesByDate.get(d) || [];
+      const total = list.reduce((acc, item) => acc + item.valor, 0);
+      const key = `${d}|${d}|todas`;
+      if (!map.has(key)) {
+        map.set(key, {
+          id: `hist-${d}`,
+          date1: d,
+          date2: d,
+          consultora: 'Todas',
+          entryCount: list.length,
+          totalAmount: total,
+          createdAt: d,
+          source: 'history',
+          clientsText: list
+            .map((e) => `${e.codigoCliente} ${e.nomeCliente} ${e.duplicata}`)
+            .join(' '),
+        });
+      }
+    }
+
+    const all = Array.from(map.values()).sort((a, b) =>
+      b.date2.localeCompare(a.date2)
+    );
+
+    const q = reportSearchQuery.trim();
+    if (!q) return all;
+    const qNorm = normalizeName(q);
+    return all.filter((item) => {
+      const haystack = normalizeName(
+        `${formatDateBR(item.date1)} ${formatDateBR(item.date2)} ${item.date1} ${item.date2} ${item.consultora} ${item.clientsText}`
+      );
+      return haystack.includes(qNorm);
+    });
+  }, [savedReports, entries, closedDays, reportSearchQuery]);
+
+  const whatsappText = useMemo(() => {
+    const isPreview =
+      reportMode === '2days' && !twoDayProgress.isComplete;
+    const headerTitle = isPreview
+      ? '*IDNARI & JMF COSMÉTICOS — RELATÓRIO PRÉVIO (PARCIAL)*'
+      : reportMode === '2days'
+        ? '*IDNARI & JMF COSMÉTICOS — FECHAMENTO 2 DIAS*'
+        : '*IDNARI & JMF COSMÉTICOS — PRESTAÇÃO DE CONTAS*';
+
+    const periodText = activeReportDates.map(formatDateBR).join(' e ');
+    let dinheiro = 0;
+    let pix = 0;
+    let cartao = 0;
+    let avariaCount = 0;
+
+    for (const e of filteredEntries) {
+      if (e.formaPagamento === 'Dinheiro') dinheiro += e.valor;
+      else if (e.formaPagamento === 'PIX') pix += e.valor;
+      else cartao += e.valor;
+      if (e.avaria) avariaCount += 1;
+    }
+    const total = dinheiro + pix + cartao;
+
+    const lines = [
+      headerTitle,
+      `Período: ${periodText}`,
+      `Consultora: ${selectedConsultora}`,
+      isPreview
+        ? `Status: Prévio (${twoDayProgress.completedCount}/2 dias lançados)`
+        : `Lançamentos: ${filteredEntries.length}`,
+      '',
+      `*Totais até o momento:*`,
+      `• Dinheiro: ${formatBRL(dinheiro)}`,
+      `• PIX: ${formatBRL(pix)}`,
+      `• Cartão: ${formatBRL(cartao)}`,
+      `*TOTAL: ${formatBRL(total)}*`,
+      ...(avariaCount > 0
+        ? [`• Avarias (não faturadas): ${avariaCount}`]
+        : []),
+      '',
+      `*Clientes (${filteredEntries.length}):*`,
+      ...filteredEntries.slice(0, 30).map((e) => {
+        const avTag = e.avaria ? ' [AVARIA]' : '';
+        const dupTag = e.duplicata ? ` Dup.${e.duplicata}` : '';
+        return `- ${formatDateBR(e.dataRota).slice(0, 5)} | [${e.codigoCliente || '—'}] ${e.nomeCliente}${dupTag} — ${e.formaPagamento}: ${formatBRL(e.valor)}${avTag}`;
+      }),
+      ...(filteredEntries.length > 30
+        ? [`... +${filteredEntries.length - 30} lançamentos no relatório A4`]
+        : []),
+    ];
+
+    return lines.join('\n');
+  }, [
+    reportMode,
+    twoDayProgress,
+    activeReportDates,
+    filteredEntries,
+    selectedConsultora,
+  ]);
+
+  const whatsappHref = useMemo(
+    () => `https://wa.me/?text=${encodeURIComponent(whatsappText)}`,
+    [whatsappText]
+  );
+
+  const saveCurrentReportSnapshot = (markPrinted: boolean) => {
+    if (activeReportDates.length === 0) return;
+    const d1 = activeReportDates[0];
+    const d2 = activeReportDates[activeReportDates.length - 1];
+    const totalAmount = filteredEntries.reduce((acc, e) => acc + e.valor, 0);
+    const nowIso = new Date().toISOString();
+    const record: SavedReportRecord = {
+      id: `rep-${d1}-${d2}-${Date.now()}`,
+      date1: d1,
+      date2: d2,
+      consultora: selectedConsultora,
+      entryCount: filteredEntries.length,
+      totalAmount,
+      createdAt: nowIso,
+      printedAt: markPrinted ? nowIso : undefined,
+    };
+    setSavedReports(upsertSavedReport(record));
+    setReportSavedNotice(
+      markPrinted
+        ? 'Relatório salvo no histórico de Relatórios Feitos!'
+        : 'Relatório guardado na consulta de Relatórios Feitos.'
+    );
+    window.setTimeout(() => setReportSavedNotice(''), 3000);
+  };
+
   const handleRefreshClick = () => {
     onRefresh();
     setJustRefreshed(true);
@@ -211,7 +487,42 @@ export const GestorView: React.FC<GestorViewProps> = ({
   };
 
   const handlePrint = () => {
+    saveCurrentReportSnapshot(true);
+    if (twoDayProgress.pairKey) {
+      setDismissedPrintKeys((prev) =>
+        prev.includes(twoDayProgress.pairKey)
+          ? prev
+          : [...prev, twoDayProgress.pairKey]
+      );
+    }
+    setShowAutoPrintModal(false);
     window.print();
+  };
+
+  const handleCloseDayAndArchive = async () => {
+    saveCurrentReportSnapshot(false);
+    await onCloseDay(selectedDate);
+  };
+
+  const handleLoadArchivedReport = (
+    rep: SavedReportRecord,
+    triggerPrint = false
+  ) => {
+    if (rep.date1 !== rep.date2) {
+      setReportMode('2days');
+      setFirstDate(rep.date1);
+      onChangeDate(rep.date2);
+    } else {
+      setReportMode('1day');
+      onChangeDate(rep.date1);
+    }
+    onChangeConsultora(rep.consultora || 'Todas');
+    setShowReportsArchivePanel(false);
+    if (triggerPrint) {
+      window.setTimeout(() => {
+        window.print();
+      }, 250);
+    }
   };
 
   const handleExportCSV = () => {
@@ -225,6 +536,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
       'NOME PAGADOR',
       'TIPO RECEBIMENTO',
       'SITUAÇÃO',
+      'AVARIA (NÃO FATURADO)',
       'FORMA PAGAMENTO',
       'VALOR (R$)',
       'OBSERVAÇÃO',
@@ -239,6 +551,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
       e.nomePagador || '',
       e.tipoRecebimento,
       e.situacaoTitulo,
+      e.avaria ? 'Sim' : 'Não',
       e.formaPagamento,
       e.valor.toFixed(2).replace('.', ','),
       e.observacao || '',
@@ -254,7 +567,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `prestacao-contas-${selectedDate || 'rota'}.csv`;
+    a.download = `prestacao-contas-${activeReportDates.join('_a_') || 'rota'}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -318,93 +631,156 @@ export const GestorView: React.FC<GestorViewProps> = ({
     }
     await onUpdateGestaoPin(trimmed);
     setNewPinInput('');
-    setPinNotice('Novo PIN da Gestão salvo na nuvem!');
+    setPinNotice('Novo PIN da Gestão salvo!');
     window.setTimeout(() => setPinNotice(''), 3000);
   };
 
-  const handleStartQuickEntry = (client: RouteClientItem) => {
-    if (dateLock.locked) return;
-    setQuickClient(client);
-    setQuickDuplicata('');
-    setQuickOrigin('');
-    setQuickStatus('');
-    setQuickThirdParty(null);
-    setQuickPayerName('');
-    setQuickPayment('');
-    setQuickValor('');
-    setQuickObs('');
-    setQuickError('');
+  const openEntryFormWithClient = (client?: {
+    codigoCliente: string;
+    nomeCliente: string;
+    consultora?: string;
+  }) => {
+    setShowEntryFormPanel(true);
+    setEntryDate(selectedDate);
+    setEntryConsultora(
+      client?.consultora ||
+        (selectedConsultora !== 'Todas'
+          ? selectedConsultora
+          : DEFAULT_CONSULTORA_NAME)
+    );
+    setEntryClientName(client?.nomeCliente || '');
+    setEntryClientCode(client?.codigoCliente || '');
+    setEntryCodeManual(Boolean(client?.codigoCliente));
+    setEntryDuplicata('');
+    setEntryOrigin('');
+    setEntryStatus('');
+    setEntryAvaria(false);
+    setEntryThirdParty(null);
+    setEntryPayerName('');
+    setEntryPayment('');
+    setEntryValor('');
+    setEntryObs('');
+    setEntryError('');
   };
 
-  const commitQuickEntry = async (payload: NewRouteEntryPayload) => {
-    const now = Date.now();
-    if (isQuickSubmitting || now - lastQuickSubmitRef.current < 1200) return;
+  const handleEntryClientNameChange = (value: string) => {
+    setEntryClientName(value);
+    if (!value.trim()) {
+      if (!entryCodeManual) setEntryClientCode('');
+      return;
+    }
+    if (!entryCodeManual) {
+      const resolved = resolveClientCodeFromName(value, routeClients, entries);
+      setEntryClientCode(resolved.code);
+    }
+  };
 
-    lastQuickSubmitRef.current = now;
-    setIsQuickSubmitting(true);
+  const handleSelectEntryAutocomplete = (selected: {
+    codigoCliente: string;
+    nomeCliente: string;
+  }) => {
+    setEntryClientName(selected.nomeCliente);
+    setEntryCodeManual(false);
+    if (selected.codigoCliente.trim()) {
+      setEntryClientCode(selected.codigoCliente.trim());
+    } else {
+      const resolved = resolveClientCodeFromName(
+        selected.nomeCliente,
+        routeClients,
+        entries
+      );
+      setEntryClientCode(resolved.code);
+    }
+  };
+
+  const commitEntryForm = async (payload: NewRouteEntryPayload) => {
+    const now = Date.now();
+    if (isEntrySubmitting || now - lastEntrySubmitRef.current < 1200) return;
+
+    lastEntrySubmitRef.current = now;
+    setIsEntrySubmitting(true);
     try {
       await onAddEntry(payload);
-      setQuickClient(null);
+      setShowEntryFormPanel(false);
       setPendingDuplicate(null);
     } finally {
-      setIsQuickSubmitting(false);
+      setIsEntrySubmitting(false);
     }
   };
 
-  const handleSubmitQuickEntry = async (e: React.FormEvent) => {
+  const handleSubmitEntryForm = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!quickClient || dateLock.locked || isQuickSubmitting) return;
-    setQuickError('');
+    if (entryDateLock.locked || isEntrySubmitting) return;
+    setEntryError('');
 
     const parsedValor = Number(
-      quickValor.trim().replace(/\./g, '').replace(',', '.')
+      entryValor.trim().replace(/\./g, '').replace(',', '.')
     );
-    if (!quickOrigin) {
-      setQuickError('Selecione Nota já Vendida ou Venda Feita no Dia.');
+    if (!entryClientName.trim()) {
+      setEntryError('Informe o nome do Cliente Titular.');
       return;
     }
-    if (!quickStatus) {
-      setQuickError('Selecione Quitando Tudo ou Haver.');
+    if (!entryOrigin) {
+      setEntryError(
+        'Selecione Nota já Vendida (Já Faturada) ou Venda Feita no Dia.'
+      );
       return;
     }
-    if (quickThirdParty === null) {
-      setQuickError('Informe se foi pago em nome de outra pessoa.');
+    if (
+      entryOrigin === 'Nota já Vendida' &&
+      !entryAvaria &&
+      !entryDuplicata.trim()
+    ) {
+      setEntryError(
+        'Informe a Duplicata (obrigatório para Nota já Vendida / Já Faturada).'
+      );
       return;
     }
-    if (quickThirdParty && !quickPayerName.trim()) {
-      setQuickError('Informe o nome de quem pagou (terceiro).');
+    if (!entryStatus) {
+      setEntryError('Selecione Quitando Tudo ou Haver.');
       return;
     }
-    if (!quickPayment) {
-      setQuickError('Selecione a forma de pagamento.');
+    if (entryThirdParty === null) {
+      setEntryError('Informe se foi pago em nome de outra pessoa.');
+      return;
+    }
+    if (entryThirdParty && !entryPayerName.trim()) {
+      setEntryError('Informe o nome de quem pagou (terceiro).');
+      return;
+    }
+    if (!entryPayment) {
+      setEntryError('Selecione a forma de pagamento.');
       return;
     }
     if (!Number.isFinite(parsedValor) || parsedValor <= 0) {
-      setQuickError('Informe um valor válido.');
+      setEntryError('Informe um valor válido.');
       return;
     }
 
     const finalCode =
-      quickClient.codigoCliente.trim() ||
-      resolveClientCodeFromName(quickClient.nomeCliente, routeClients, entries)
+      entryClientCode.trim() ||
+      resolveClientCodeFromName(entryClientName.trim(), routeClients, entries)
         .code;
 
     const payload: NewRouteEntryPayload = {
-      dataRota: selectedDate,
-      consultora: (quickClient.consultora || DEFAULT_CONSULTORA_NAME).slice(
+      dataRota: entryDate,
+      consultora: (entryConsultora.trim() || DEFAULT_CONSULTORA_NAME).slice(
         0,
         80
       ),
       codigoCliente: finalCode.slice(0, 24),
-      duplicata: quickDuplicata.trim().slice(0, 32),
-      nomeCliente: quickClient.nomeCliente.slice(0, 120),
-      pagoPorTerceiro: quickThirdParty,
-      nomePagador: quickThirdParty ? quickPayerName.trim().slice(0, 120) : '',
-      tipoRecebimento: quickOrigin,
-      situacaoTitulo: quickStatus,
-      formaPagamento: quickPayment,
+      duplicata: entryDuplicata.trim().slice(0, 32),
+      nomeCliente: entryClientName.trim().slice(0, 120),
+      pagoPorTerceiro: entryThirdParty,
+      nomePagador: entryThirdParty
+        ? entryPayerName.trim().slice(0, 120)
+        : '',
+      tipoRecebimento: entryOrigin,
+      situacaoTitulo: entryStatus,
+      avaria: entryAvaria,
+      formaPagamento: entryPayment,
       valor: Math.round(parsedValor * 100) / 100,
-      observacao: quickObs.trim().slice(0, 300),
+      observacao: entryObs.trim().slice(0, 300),
     };
 
     const similarMatches = findSimilarEntries(payload, entries);
@@ -413,7 +789,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
       return;
     }
 
-    await commitQuickEntry(payload);
+    await commitEntryForm(payload);
   };
 
   const canReopenToday =
@@ -423,17 +799,143 @@ export const GestorView: React.FC<GestorViewProps> = ({
 
   return (
     <div className="py-5 px-3 sm:px-6">
+      {/* Alerta automático quando os 2 dias estão feitos e completados */}
+      {showAutoPrintModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="no-print fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white border-2 border-emerald-600 shadow-2xl overflow-hidden">
+            <div className="bg-emerald-700 text-white px-5 py-4 flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <Printer className="w-6 h-6 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-base font-extrabold uppercase tracking-wide">
+                    2 Dias Completos! Pronto para Imprimir
+                  </h2>
+                  <p className="text-xs text-emerald-100 mt-0.5">
+                    Recebimentos de{' '}
+                    <strong>
+                      {activeReportDates.map(formatDateBR).join(' e ')}
+                    </strong>{' '}
+                    concluídos.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setDismissedPrintKeys((prev) => [
+                    ...prev,
+                    twoDayProgress.pairKey,
+                  ]);
+                  setShowAutoPrintModal(false);
+                }}
+                aria-label="Fechar aviso"
+                className="text-white/80 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-sm text-neutral-700">
+              <p>
+                Os 2 dias do relatório já possuem lançamentos e estão prontos
+                na folha A4 de <strong>página única</strong> ({filteredEntries.length}{' '}
+                {filteredEntries.length === 1 ? 'recebimento' : 'recebimentos'}).
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={handlePrint}
+                  className="flex-1 h-11 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>Imprimir Relatório Agora</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDismissedPrintKeys((prev) => [
+                      ...prev,
+                      twoDayProgress.pairKey,
+                    ]);
+                    setShowAutoPrintModal(false);
+                  }}
+                  className="h-11 px-4 rounded-xl border border-neutral-300 text-neutral-700 text-xs font-semibold hover:bg-neutral-50 cursor-pointer"
+                >
+                  Imprimir Depois
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Barra de Controles do Gestor (oculta na impressão) */}
       <div className="no-print max-w-[210mm] mx-auto mb-4 bg-white border border-neutral-200 rounded-xl p-4 shadow-sm space-y-3">
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-          {/* Filtros */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1">
+        {/* Linha 1: Modo 2 Dias / 1 Dia + Filtros de Data e Consultora */}
+        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 flex-1">
+            <div>
+              <span className="block text-xs font-bold text-neutral-700 mb-1">
+                Período do Relatório
+              </span>
+              <div className="grid grid-cols-2 h-10 rounded-lg border border-neutral-300 bg-stone-50 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setReportMode('2days')}
+                  className={`rounded-md text-xs font-bold transition-colors cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    reportMode === '2days'
+                      ? 'bg-neutral-950 text-white'
+                      : 'text-neutral-600 hover:text-neutral-900'
+                  }`}
+                >
+                  <CalendarRange className="w-3.5 h-3.5" />
+                  <span>2 Dias</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReportMode('1day')}
+                  className={`rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                    reportMode === '1day'
+                      ? 'bg-neutral-950 text-white'
+                      : 'text-neutral-600 hover:text-neutral-900'
+                  }`}
+                >
+                  1 Dia
+                </button>
+              </div>
+            </div>
+
+            {reportMode === '2days' && (
+              <div>
+                <label
+                  htmlFor="gestor-data-1"
+                  className="block text-xs font-bold text-neutral-700 mb-1"
+                >
+                  1º Dia da Rota
+                </label>
+                <input
+                  id="gestor-data-1"
+                  type="date"
+                  value={firstDate}
+                  onChange={(e) => {
+                    setFirstDate(e.target.value);
+                    setConfirmReopen(false);
+                  }}
+                  className="w-full h-10 px-2.5 rounded-lg border border-neutral-300 bg-white text-sm text-neutral-900 font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#1f4e78]"
+                />
+              </div>
+            )}
+
             <div>
               <label
                 htmlFor="gestor-data-filtro"
-                className="block text-xs font-semibold text-neutral-600 mb-1"
+                className="block text-xs font-bold text-neutral-700 mb-1"
               >
-                Data da Rota
+                {reportMode === '2days' ? '2º Dia da Rota' : 'Data da Rota'}
               </label>
               <input
                 id="gestor-data-filtro"
@@ -443,16 +945,16 @@ export const GestorView: React.FC<GestorViewProps> = ({
                   onChangeDate(e.target.value);
                   setConfirmReopen(false);
                 }}
-                className="w-full h-10 px-3 rounded-lg border border-neutral-300 bg-white text-sm text-neutral-900 font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#1f4e78]"
+                className="w-full h-10 px-2.5 rounded-lg border border-neutral-300 bg-white text-sm text-neutral-900 font-mono-tabular focus:outline-none focus:ring-2 focus:ring-[#1f4e78]"
               />
             </div>
 
-            <div>
+            <div className={reportMode === '1day' ? 'sm:col-span-2' : ''}>
               <label
                 htmlFor="gestor-consultora-filtro"
-                className="block text-xs font-semibold text-neutral-600 mb-1"
+                className="block text-xs font-bold text-neutral-700 mb-1"
               >
-                Filtrar por Consultora
+                Consultora
               </label>
               <select
                 id="gestor-consultora-filtro"
@@ -469,120 +971,581 @@ export const GestorView: React.FC<GestorViewProps> = ({
               </select>
             </div>
           </div>
+        </div>
 
-          {/* Ações */}
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+        {/* Linha 2: Ações principais */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              showEntryFormPanel
+                ? setShowEntryFormPanel(false)
+                : openEntryFormWithClient()
+            }
+            className="h-9 px-3 rounded-lg bg-neutral-950 hover:bg-neutral-800 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5 text-[#b58938]" />
+            <span>Lançar na Gestão</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowRosterPanel((prev) => !prev)}
+            className="h-9 px-3 rounded-lg border border-neutral-300 bg-stone-50 hover:bg-stone-100 text-neutral-900 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Users className="w-3.5 h-3.5 text-[#b58938]" />
+            <span>Clientes ({filteredRouteClients.length})</span>
+            {showRosterPanel ? (
+              <ChevronUp className="w-3.5 h-3.5" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowReportsArchivePanel((prev) => !prev)}
+            className="h-9 px-3 rounded-lg border border-neutral-300 bg-stone-50 hover:bg-stone-100 text-neutral-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Archive className="w-3.5 h-3.5 text-[#1f4e78]" />
+            <span>Consultar Relatórios Feitos ({searchableReports.length})</span>
+          </button>
+
+          <a
+            href={whatsappHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={`h-9 px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              reportMode === '2days' && !twoDayProgress.isComplete
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm'
+                : 'border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900'
+            }`}
+          >
+            <MessageCircle className="w-3.5 h-3.5" />
+            <span>
+              {reportMode === '2days' && !twoDayProgress.isComplete
+                ? 'Enviar Prévio (WhatsApp)'
+                : 'Enviar WhatsApp'}
+            </span>
+          </a>
+
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard.writeText(whatsappText).then(() => {
+                setCopiedWhatsApp(true);
+                window.setTimeout(() => setCopiedWhatsApp(false), 2200);
+              });
+            }}
+            title="Copiar texto formatado para colar no WhatsApp"
+            className="h-9 px-2.5 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            {copiedWhatsApp ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Copiado</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Copiar Texto</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handlePrint}
+            className="h-9 px-3.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Printer className="w-4 h-4" />
+            <span>Imprimir 1 Página A4</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => saveCurrentReportSnapshot(false)}
+            title="Guardar este relatório para consultar e imprimir depois"
+            className="h-9 px-3 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <BookmarkCheck className="w-3.5 h-3.5 text-[#1f4e78]" />
+            <span>Salvar p/ Depois</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowPinPanel((prev) => !prev)}
+            className="h-9 px-2.5 rounded-lg border border-neutral-300 bg-stone-50 hover:bg-stone-100 text-neutral-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-[#1f4e78]" />
+            <span>PIN</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowLinkPanel((prev) => !prev)}
+            className="h-9 px-2.5 rounded-lg border border-neutral-300 bg-stone-50 hover:bg-stone-100 text-neutral-900 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Link2 className="w-3.5 h-3.5 text-emerald-700" />
+            <span>{isLocalOnly ? 'Planilha' : 'Link da Jôse'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleRefreshClick}
+            className="h-9 px-2.5 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            {justRefreshed ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Atualizado</span>
+              </>
+            ) : (
+              <>
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Atualizar</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportCSV}
+            title="Baixar planilha CSV compatível com Google Planilhas e Excel"
+            className="h-9 px-2.5 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+            <span>CSV</span>
+          </button>
+
+          {!dateLock.locked && filteredEntries.length > 0 && (
             <button
               type="button"
-              onClick={() => setShowRosterPanel((prev) => !prev)}
-              className="h-10 px-3 rounded-lg border border-neutral-300 bg-stone-50 hover:bg-stone-100 text-neutral-900 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => void handleCloseDayAndArchive()}
+              className="h-9 px-3 rounded-lg bg-[#1f4e78] hover:bg-[#173c5d] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
             >
-              <Users className="w-3.5 h-3.5 text-[#b58938]" />
-              <span>Clientes ({filteredRouteClients.length})</span>
-              {showRosterPanel ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
+              <Lock className="w-3.5 h-3.5" />
+              <span>Fechar Dia</span>
             </button>
+          )}
 
-            <button
-              type="button"
-              onClick={() => setShowPinPanel((prev) => !prev)}
-              className="h-10 px-3 rounded-lg border border-neutral-300 bg-stone-50 hover:bg-stone-100 text-neutral-900 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <KeyRound className="w-3.5 h-3.5 text-[#1f4e78]" />
-              <span>PIN da Gestão</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowLinkPanel((prev) => !prev)}
-              className="h-10 px-3 rounded-lg border border-neutral-300 bg-stone-50 hover:bg-stone-100 text-neutral-900 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Link2 className="w-3.5 h-3.5 text-emerald-700" />
-              <span>{isLocalOnly ? 'Conectar Planilha' : 'Link da Jôse'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleRefreshClick}
-              className="h-10 px-3 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {justRefreshed ? (
-                <>
-                  <Check className="w-4 h-4 text-emerald-600" />
-                  <span>Atualizado</span>
-                </>
-              ) : (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Atualizar Dados</span>
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleExportCSV}
-              title="Baixar planilha CSV compatível com Google Planilhas e Excel"
-              className="h-10 px-3 rounded-lg border border-neutral-300 bg-white hover:bg-neutral-50 text-neutral-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
-              <span>Google Planilhas (CSV)</span>
-            </button>
-
-            {!dateLock.locked && filteredEntries.length > 0 && (
+          {!dateLock.locked &&
+            filteredEntries.length > 0 &&
+            (!confirmClear ? (
               <button
                 type="button"
-                onClick={() => void onCloseDay(selectedDate)}
-                className="h-10 px-3.5 rounded-lg bg-[#1f4e78] hover:bg-[#173c5d] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => setConfirmClear(true)}
+                className="h-9 px-2.5 rounded-lg text-neutral-500 hover:text-red-700 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
               >
-                <Lock className="w-3.5 h-3.5" />
-                <span>Fechar Dia</span>
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Limpar Dia</span>
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handlePrint}
-              className="h-10 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-2 shadow-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Printer className="w-4 h-4" />
-              <span>Imprimir Relatório / Salvar PDF</span>
-            </button>
-
-            {!dateLock.locked && filteredEntries.length > 0 && (
-              !confirmClear ? (
+            ) : (
+              <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-2 py-1">
                 <button
                   type="button"
-                  onClick={() => setConfirmClear(true)}
-                  className="h-10 px-3 rounded-lg text-neutral-500 hover:text-red-700 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => void handleConfirmClear()}
+                  className="h-7 px-2 rounded bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>Limpar Dados de Teste</span>
+                  Confirmar
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(false)}
+                  className="h-7 px-2 rounded text-neutral-600 text-xs font-medium cursor-pointer"
+                >
+                  Cancelar
+                </button>
+              </div>
+            ))}
+        </div>
+
+        {/* Banner de progresso dos 2 dias */}
+        {reportMode === '2days' && (
+          <div
+            className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3.5 py-2 rounded-lg border text-xs ${
+              twoDayProgress.isComplete
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                : 'bg-amber-50 border-amber-200 text-amber-950'
+            }`}
+          >
+            <span>
+              {twoDayProgress.isComplete ? (
+                <>
+                  <strong>2 Dias Completos:</strong> Os dias{' '}
+                  <strong>
+                    {activeReportDates.map(formatDateBR).join(' e ')}
+                  </strong>{' '}
+                  já têm lançamentos e estão prontos para impressão em 1 página.
+                </>
               ) : (
-                <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 rounded-lg px-2 py-1">
-                  <button
-                    type="button"
-                    onClick={() => void handleConfirmClear()}
-                    className="h-7 px-2.5 rounded bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-                  >
-                    Confirmar limpeza
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmClear(false)}
-                    className="h-7 px-2 rounded text-neutral-600 hover:text-neutral-900 text-xs font-medium cursor-pointer whitespace-nowrap"
-                  >
-                    Cancelar
-                  </button>
-                </div>
-              )
+                <>
+                  <strong>Relatório Prévio ({twoDayProgress.completedCount}/2 dias):</strong>{' '}
+                  Enquanto os 2 dias ainda não forem completados, use{' '}
+                  <strong>Enviar Prévio (WhatsApp)</strong> para compartilhar a prévia.
+                </>
+              )}
+            </span>
+            {twoDayProgress.isComplete && (
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Imprimir Agora</span>
+              </button>
             )}
           </div>
-        </div>
+        )}
+
+        {reportSavedNotice && (
+          <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold">
+            {reportSavedNotice}
+          </div>
+        )}
+
+        {/* Formulário de Lançamento da Gestão com Autocomplete Dinâmico */}
+        {showEntryFormPanel && (
+          <form
+            onSubmit={(e) => void handleSubmitEntryForm(e)}
+            className="p-4 rounded-xl border border-[#1f4e78]/30 bg-blue-50/30 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-extrabold uppercase tracking-wide text-neutral-900">
+                Novo Lançamento pela Gestão
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowEntryFormPanel(false)}
+                className="text-xs font-semibold text-neutral-500 hover:text-neutral-900 cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+
+            {entryDateLock.locked && (
+              <p className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {entryDateLock.message}
+              </p>
+            )}
+
+            {entryError && (
+              <p className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {entryError}
+              </p>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-bold text-neutral-700 mb-1">
+                  Data do Lançamento
+                </label>
+                <input
+                  type="date"
+                  value={entryDate}
+                  onChange={(e) => setEntryDate(e.target.value)}
+                  className="w-full h-10 px-2.5 rounded-lg border border-neutral-300 bg-white text-xs font-mono-tabular"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label
+                  htmlFor="gestor-cliente-nome"
+                  className="block text-[11px] font-bold text-neutral-700 mb-1"
+                >
+                  Cliente Titular (Quem deve dar baixa no título) *
+                </label>
+                <ClientAutocompleteInput
+                  id="gestor-cliente-nome"
+                  value={entryClientName}
+                  onChange={handleEntryClientNameChange}
+                  onSelectClient={handleSelectEntryAutocomplete}
+                  routeClients={routeClients}
+                  entries={entries}
+                  activeDate={entryDate}
+                  disabled={entryDateLock.locked || isEntrySubmitting}
+                  required
+                  placeholder="Digite 2+ letras ou código do cliente..."
+                  inputClassName="w-full h-10 pl-3 pr-8 rounded-lg border border-neutral-300 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-[#1f4e78]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div>
+                <label className="block text-[11px] font-bold text-neutral-700 mb-1">
+                  Código Cliente
+                </label>
+                <input
+                  type="text"
+                  value={entryClientCode}
+                  onChange={(e) => {
+                    setEntryClientCode(e.target.value);
+                    setEntryCodeManual(Boolean(e.target.value.trim()));
+                  }}
+                  placeholder="Auto"
+                  className="w-full h-9 px-2.5 rounded-lg border border-neutral-300 bg-white text-xs font-mono-tabular"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-neutral-700 mb-1">
+                  Duplicata{' '}
+                  {entryOrigin === 'Nota já Vendida' && !entryAvaria ? '*' : ''}
+                </label>
+                <input
+                  type="text"
+                  value={entryDuplicata}
+                  required={entryOrigin === 'Nota já Vendida' && !entryAvaria}
+                  onChange={(e) => setEntryDuplicata(e.target.value)}
+                  placeholder={
+                    entryOrigin === 'Nota já Vendida' && !entryAvaria
+                      ? 'Obrigatória (ex: 01/02)'
+                      : 'Opcional'
+                  }
+                  className="w-full h-9 px-2.5 rounded-lg border border-neutral-300 bg-white text-xs font-mono-tabular"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-neutral-700 mb-1">
+                  Consultora
+                </label>
+                <input
+                  type="text"
+                  value={entryConsultora}
+                  onChange={(e) => setEntryConsultora(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-lg border border-neutral-300 bg-white text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-neutral-700 mb-1">
+                  Valor (R$) *
+                </label>
+                <input
+                  type="text"
+                  value={entryValor}
+                  onChange={(e) => setEntryValor(e.target.value)}
+                  placeholder="Ex: 150,00"
+                  className="w-full h-9 px-2.5 rounded-lg border border-neutral-300 bg-white text-xs font-mono-tabular font-bold"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <select
+                value={entryOrigin}
+                onChange={(e) =>
+                  setEntryOrigin(e.target.value as ReceiptOrigin | '')
+                }
+                className="h-9 px-2 rounded-lg border border-neutral-300 bg-white text-xs"
+              >
+                <option value="">Tipo Recebimento...</option>
+                {RECEIPT_ORIGINS.map((o) => (
+                  <option key={o} value={o}>
+                    {o === 'Nota já Vendida'
+                      ? 'Nota já Vendida (Faturada)'
+                      : o}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={entryStatus}
+                onChange={(e) =>
+                  setEntryStatus(e.target.value as SettlementStatus | '')
+                }
+                className="h-9 px-2 rounded-lg border border-neutral-300 bg-white text-xs"
+              >
+                <option value="">Quitando Tudo / Haver...</option>
+                {SETTLEMENT_STATUSES.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={entryPayment}
+                onChange={(e) =>
+                  setEntryPayment(e.target.value as PaymentMethod | '')
+                }
+                className="h-9 px-2 rounded-lg border border-neutral-300 bg-white text-xs"
+              >
+                <option value="">Forma Pagamento...</option>
+                {PAYMENT_METHODS.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setEntryAvaria((prev) => !prev)}
+                className={`h-9 px-2.5 rounded-lg border text-xs font-bold cursor-pointer ${
+                  entryAvaria
+                    ? 'bg-rose-700 border-rose-700 text-white'
+                    : 'bg-white border-neutral-300 text-neutral-700'
+                }`}
+              >
+                {entryAvaria ? 'AVARIA (Não faturar)' : 'Avaria: Não'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <select
+                value={
+                  entryThirdParty === null
+                    ? ''
+                    : entryThirdParty
+                      ? 'sim'
+                      : 'nao'
+                }
+                onChange={(e) => {
+                  if (e.target.value === 'sim') setEntryThirdParty(true);
+                  else if (e.target.value === 'nao') {
+                    setEntryThirdParty(false);
+                    setEntryPayerName('');
+                  } else setEntryThirdParty(null);
+                }}
+                className="h-9 px-2 rounded-lg border border-neutral-300 bg-white text-xs"
+              >
+                <option value="">Pago por outra pessoa?...</option>
+                <option value="nao">Não (própria cliente)</option>
+                <option value="sim">Sim (outra pessoa)</option>
+              </select>
+
+              {entryThirdParty && (
+                <input
+                  type="text"
+                  value={entryPayerName}
+                  onChange={(e) => setEntryPayerName(e.target.value)}
+                  placeholder="Nome de quem pagou (obrigatório)"
+                  className="h-9 px-2.5 rounded-lg border border-amber-400 bg-white text-xs"
+                />
+              )}
+
+              <div
+                className={`flex gap-2 ${
+                  entryThirdParty ? '' : 'sm:col-span-2'
+                }`}
+              >
+                <input
+                  type="text"
+                  value={entryObs}
+                  onChange={(e) => setEntryObs(e.target.value)}
+                  placeholder="Observação (opcional)"
+                  className="flex-1 h-9 px-2.5 rounded-lg border border-neutral-300 bg-white text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={entryDateLock.locked || isEntrySubmitting}
+                  className="h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer shrink-0 disabled:opacity-60"
+                >
+                  {isEntrySubmitting ? 'Salvando...' : 'Salvar Lançamento'}
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Painel de Consulta de Relatórios Feitos para Imprimir Depois */}
+        {showReportsArchivePanel && (
+          <div className="pt-3 border-t border-neutral-200 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-extrabold uppercase tracking-wide text-neutral-900">
+                  Consultar Relatórios Feitos (Reimprimir Depois)
+                </h3>
+                <p className="text-xs text-neutral-500">
+                  Pesquise por data (ex: 14/12), consultora ou nome do cliente para reabrir e imprimir.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => saveCurrentReportSnapshot(false)}
+                className="h-8 px-3 rounded-lg bg-neutral-950 text-white text-xs font-semibold cursor-pointer shrink-0"
+              >
+                + Salvar Relatório Atual
+              </button>
+            </div>
+
+            <div className="relative">
+              <input
+                type="text"
+                value={reportSearchQuery}
+                onChange={(e) => setReportSearchQuery(e.target.value)}
+                placeholder="Consultar por data (14/12/2026), consultora ou cliente..."
+                className="w-full h-10 pl-3.5 pr-9 rounded-lg border border-neutral-300 bg-white text-xs text-neutral-900 focus:outline-none focus:ring-2 focus:ring-[#1f4e78]"
+              />
+              <Search className="w-4 h-4 text-neutral-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            </div>
+
+            {searchableReports.length === 0 ? (
+              <p className="text-xs text-neutral-500 italic py-2">
+                Nenhum relatório encontrado para esta consulta.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
+                {searchableReports.map((rep) => (
+                  <div
+                    key={rep.id}
+                    className="flex items-center justify-between gap-2 p-2.5 rounded-lg border border-neutral-200 bg-stone-50 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-bold text-neutral-900 truncate">
+                        {rep.date1 === rep.date2
+                          ? formatDateBR(rep.date1)
+                          : `${formatDateBR(rep.date1)} e ${formatDateBR(rep.date2)}`}
+                        <span className="ml-1.5 font-normal text-neutral-600">
+                          · {rep.consultora}
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-neutral-600 font-mono-tabular">
+                        {rep.entryCount}{' '}
+                        {rep.entryCount === 1 ? 'lançamento' : 'lançamentos'} ·{' '}
+                        <strong>{formatBRL(rep.totalAmount)}</strong>
+                        {rep.printedAt ? ' · Impresso' : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleLoadArchivedReport(rep, false)}
+                        className="h-7 px-2 rounded border border-neutral-300 bg-white hover:bg-neutral-100 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Abrir
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleLoadArchivedReport(rep, true)}
+                        className="h-7 px-2 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Printer className="w-3 h-3" />
+                        <span>Imprimir</span>
+                      </button>
+                      {rep.source === 'saved' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSavedReports(deleteSavedReport(rep.id))
+                          }
+                          title="Remover dos salvos"
+                          className="w-7 h-7 flex items-center justify-center rounded text-neutral-400 hover:text-red-600 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Botão opcional para carregar 3 exemplos caso a base esteja vazia */}
         {entries.length === 0 && !dateLock.locked && (
@@ -622,7 +1585,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
             ) : (
               <div className="space-y-2">
                 <div>
-                  <h3 className="text-xs font-bold uppercase tracking-wide text-neutral-800">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-neutral-800">
                     Link Automático para o Celular da Jôse &amp; Planilha Google
                   </h3>
                   <p className="text-xs text-neutral-500">
@@ -670,7 +1633,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
         {showPinPanel && (
           <div className="pt-3 border-t border-neutral-200 space-y-2.5">
             <div>
-              <h3 className="text-xs font-bold uppercase tracking-wide text-neutral-800">
+              <h3 className="text-xs font-extrabold uppercase tracking-wide text-neutral-800">
                 Alterar Senha (PIN) do Usuário Gestão
               </h3>
               <p className="text-xs text-neutral-500">
@@ -760,9 +1723,8 @@ export const GestorView: React.FC<GestorViewProps> = ({
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
                 <span>
-                  Há recebimento em <strong>dinheiro em espécie</strong> em{' '}
-                  {formatDateBR(selectedDate)}. Ao concluir a rota, clique em{' '}
-                  <strong>Fechar Dia</strong> e imprima o relatório diário.
+                  Há recebimento em <strong>dinheiro em espécie</strong> no período. Ao concluir a rota, clique em{' '}
+                  <strong>Fechar Dia</strong> e imprima o relatório.
                 </span>
               </div>
             </div>
@@ -778,7 +1740,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
             >
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-xs font-bold uppercase tracking-wide text-neutral-800">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wide text-neutral-800">
                     Lançar Lista de Clientes na Planilha (Em Lote)
                   </h3>
                   <p className="text-xs text-neutral-500">
@@ -822,12 +1784,21 @@ export const GestorView: React.FC<GestorViewProps> = ({
             </form>
 
             {filteredRouteClients.length > 0 && (
-              <div>
-                <p className="text-xs font-semibold text-neutral-700 mb-2">
-                  Clientes na rota desta data ({filteredRouteClients.length}):
-                </p>
+              <div className="space-y-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-neutral-700">
+                    Clientes na rota ({filteredRouteClients.length}) — pesquise para filtrar:
+                  </p>
+                  <input
+                    type="text"
+                    value={rosterSearch}
+                    onChange={(e) => setRosterSearch(e.target.value)}
+                    placeholder="Filtrar cliente (2+ letras ou código)..."
+                    className="h-8 px-3 rounded-lg border border-neutral-300 bg-white text-xs text-neutral-900 sm:w-64"
+                  />
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto pr-1">
-                  {filteredRouteClients.map((client) => {
+                  {visibleRosterClients.map((client) => {
                     const isPaid = paidNamesSet.has(
                       normalizeName(client.nomeCliente)
                     );
@@ -857,7 +1828,7 @@ export const GestorView: React.FC<GestorViewProps> = ({
                           {!dateLock.locked && (
                             <button
                               type="button"
-                              onClick={() => handleStartQuickEntry(client)}
+                              onClick={() => openEntryFormWithClient(client)}
                               className="h-7 px-2.5 rounded bg-[#1f4e78] hover:bg-[#173c5d] text-white text-[11px] font-semibold cursor-pointer"
                             >
                               Lançar
@@ -876,158 +1847,23 @@ export const GestorView: React.FC<GestorViewProps> = ({
                     );
                   })}
                 </div>
-              </div>
-            )}
-
-            {/* Formulário rápido para lançar pagamento direto da lista do Gestor */}
-            {quickClient && !dateLock.locked && (
-              <form
-                onSubmit={(e) => void handleSubmitQuickEntry(e)}
-                className="p-3.5 rounded-xl border border-[#1f4e78]/30 bg-blue-50/40 space-y-3"
-              >
-                <div className="flex items-center justify-between">
-                  <p className="text-xs font-bold text-neutral-900">
-                    Lançar Recebimento: [{quickClient.codigoCliente || 'Auto'}]{' '}
-                    {quickClient.nomeCliente}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setQuickClient(null)}
-                    className="text-xs text-neutral-500 hover:text-neutral-900 cursor-pointer"
-                  >
-                    Fechar
-                  </button>
-                </div>
-
-                {quickError && (
-                  <p className="text-xs font-semibold text-red-700">
-                    {quickError}
-                  </p>
-                )}
-
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  <select
-                    value={quickOrigin}
-                    onChange={(e) =>
-                      setQuickOrigin(e.target.value as ReceiptOrigin | '')
-                    }
-                    className="h-9 px-2 rounded border border-neutral-300 bg-white text-xs"
-                  >
-                    <option value="">Tipo Recebimento...</option>
-                    {RECEIPT_ORIGINS.map((o) => (
-                      <option key={o} value={o}>
-                        {o}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    value={quickStatus}
-                    onChange={(e) =>
-                      setQuickStatus(e.target.value as SettlementStatus | '')
-                    }
-                    className="h-9 px-2 rounded border border-neutral-300 bg-white text-xs"
-                  >
-                    <option value="">Haver / Quitação...</option>
-                    {SETTLEMENT_STATUSES.map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    value={quickPayment}
-                    onChange={(e) =>
-                      setQuickPayment(e.target.value as PaymentMethod | '')
-                    }
-                    className="h-9 px-2 rounded border border-neutral-300 bg-white text-xs"
-                  >
-                    <option value="">Forma Pagamento...</option>
-                    {PAYMENT_METHODS.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-
-                  <input
-                    type="text"
-                    value={quickValor}
-                    onChange={(e) => setQuickValor(e.target.value)}
-                    placeholder="Valor R$ (ex: 150,00)"
-                    className="h-9 px-2.5 rounded border border-neutral-300 bg-white text-xs font-mono-tabular"
-                  />
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <select
-                    value={
-                      quickThirdParty === null
-                        ? ''
-                        : quickThirdParty
-                          ? 'sim'
-                          : 'nao'
-                    }
-                    onChange={(e) => {
-                      if (e.target.value === 'sim') setQuickThirdParty(true);
-                      else if (e.target.value === 'nao') {
-                        setQuickThirdParty(false);
-                        setQuickPayerName('');
-                      } else setQuickThirdParty(null);
-                    }}
-                    className="h-9 px-2 rounded border border-neutral-300 bg-white text-xs"
-                  >
-                    <option value="">Pago por outra pessoa?...</option>
-                    <option value="nao">Não (própria cliente)</option>
-                    <option value="sim">Sim (outra pessoa)</option>
-                  </select>
-
-                  {quickThirdParty ? (
-                    <input
-                      type="text"
-                      value={quickPayerName}
-                      onChange={(e) => setQuickPayerName(e.target.value)}
-                      placeholder="Nome de quem pagou (obrigatório)"
-                      className="h-9 px-2.5 rounded border border-amber-400 bg-white text-xs"
-                    />
-                  ) : (
-                    <input
-                      type="text"
-                      value={quickDuplicata}
-                      onChange={(e) => setQuickDuplicata(e.target.value)}
-                      placeholder="Duplicata (opcional)"
-                      className="h-9 px-2.5 rounded border border-neutral-300 bg-white text-xs"
-                    />
+                {rosterSearch.trim().length < 2 &&
+                  filteredRouteClients.length > 12 && (
+                    <p className="text-[11px] text-neutral-500">
+                      Mostrando 12 de {filteredRouteClients.length} clientes. Digite 2+ caracteres acima para localizar qualquer cliente.
+                    </p>
                   )}
-
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={quickObs}
-                      onChange={(e) => setQuickObs(e.target.value)}
-                      placeholder="Obs. (opcional)"
-                      className="flex-1 h-9 px-2.5 rounded border border-neutral-300 bg-white text-xs"
-                    />
-                    <button
-                      type="submit"
-                      disabled={isQuickSubmitting}
-                      className="h-9 px-3 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer shrink-0 disabled:opacity-60"
-                    >
-                      {isQuickSubmitting ? 'Salvando...' : 'Salvar'}
-                    </button>
-                  </div>
-                </div>
-              </form>
+              </div>
             )}
           </div>
         )}
       </div>
 
-      {/* Área de Impressão A4 */}
+      {/* Área de Impressão A4 (Sempre em 1 única página) */}
       <A4ReportSheet
         entries={filteredEntries}
         selectedDate={selectedDate}
+        reportDates={activeReportDates}
         selectedConsultora={selectedConsultora}
         onDeleteEntry={(id) => void onDeleteEntry(id)}
         showDeleteControls={true}
@@ -1038,9 +1874,9 @@ export const GestorView: React.FC<GestorViewProps> = ({
         <DuplicateAlertModal
           candidate={pendingDuplicate.payload}
           matches={pendingDuplicate.matches}
-          isSubmitting={isQuickSubmitting}
+          isSubmitting={isEntrySubmitting}
           onCancel={() => setPendingDuplicate(null)}
-          onConfirm={() => void commitQuickEntry(pendingDuplicate.payload)}
+          onConfirm={() => void commitEntryForm(pendingDuplicate.payload)}
         />
       )}
     </div>

@@ -48,7 +48,7 @@
 
 @page {
   size: A4 portrait;
-  margin: 8mm;
+  margin: 5mm;
 }
 
 @media print {
@@ -78,10 +78,15 @@
   .a4-sheet {
     width: 100% !important;
     min-height: auto !important;
+    max-height: 285mm !important;
     margin: 0 !important;
-    padding: 4mm 6mm !important;
+    padding: 3mm 4mm !important;
     box-shadow: none !important;
     border: none !important;
     page-break-inside: avoid;
+    break-inside: avoid;
+    page-break-after: avoid;
+    break-after: avoid;
+    overflow: hidden !important;
   }
 }

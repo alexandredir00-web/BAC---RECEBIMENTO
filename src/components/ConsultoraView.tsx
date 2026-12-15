@@ -6,10 +6,10 @@ import {
   CreditCard,
   Trash2,
   UserCheck,
-  Users,
   Lock,
   CloudOff,
   Check,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   ClosedDayInfo,
@@ -34,6 +34,7 @@ import {
   resolveClientCodeFromName,
 } from '../utils/storage';
 import { DuplicateAlertModal } from './DuplicateAlertModal';
+import { ClientAutocompleteInput } from './ClientAutocompleteInput';
 
 interface ConsultoraViewProps {
   entries: RouteEntry[];
@@ -87,6 +88,7 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
   const [situacaoTitulo, setSituacaoTitulo] = useState<SettlementStatus | ''>(
     ''
   );
+  const [avaria, setAvaria] = useState<boolean>(false);
   const [pagoPorTerceiro, setPagoPorTerceiro] = useState<boolean | null>(null);
   const [nomePagador, setNomePagador] = useState<string>('');
   const [formaPagamento, setFormaPagamento] = useState<PaymentMethod | ''>('');
@@ -167,32 +169,10 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
     });
   }, [routeClients, dataRota, consultora]);
 
-  const autocompleteNames = useMemo(() => {
-    const seen = new Map<string, string>();
-    for (const c of routeClients) {
-      const key = normalizeName(c.nomeCliente);
-      if (key && !seen.has(key)) seen.set(key, c.nomeCliente.trim());
-    }
-    for (const e of entries) {
-      const key = normalizeName(e.nomeCliente);
-      if (key && !seen.has(key)) seen.set(key, e.nomeCliente.trim());
-    }
-    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  }, [routeClients, entries]);
-
-  const paidClientNamesToday = useMemo(() => {
-    const set = new Set<string>();
-    for (const e of entries) {
-      if (e.dataRota === dataRota) {
-        set.add(normalizeName(e.nomeCliente));
-      }
-    }
-    return set;
-  }, [entries, dataRota]);
-
-  const handleSelectRouteClient = (clientId: string) => {
-    const selected = availableRouteClients.find((c) => c.id === clientId);
-    if (!selected) return;
+  const handleSelectAutocompleteClient = (selected: {
+    codigoCliente: string;
+    nomeCliente: string;
+  }) => {
     setNomeCliente(selected.nomeCliente);
     setCodeManuallyEdited(false);
     if (selected.codigoCliente.trim()) {
@@ -229,6 +209,7 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
       setNomeCliente('');
       setTipoRecebimento('');
       setSituacaoTitulo('');
+      setAvaria(false);
       setPagoPorTerceiro(null);
       setNomePagador('');
       setFormaPagamento('');
@@ -277,7 +258,15 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
       setFeedback({
         type: 'error',
         message:
-          'Selecione o Tipo de Recebimento: Nota já Vendida ou Venda Feita no Dia.',
+          'Selecione o Tipo de Recebimento: Nota já Vendida (Já Faturada) ou Venda Feita no Dia.',
+      });
+      return;
+    }
+    if (tipoRecebimento === 'Nota já Vendida' && !avaria && !duplicata.trim()) {
+      setFeedback({
+        type: 'error',
+        message:
+          'Informe o número da Duplicata (obrigatório para Nota já Vendida / Já Faturada).',
       });
       return;
     }
@@ -342,6 +331,7 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
       nomePagador: pagoPorTerceiro ? pagadorTrimmed.slice(0, 120) : '',
       tipoRecebimento,
       situacaoTitulo,
+      avaria,
       formaPagamento,
       valor: Math.round(parsedValor * 100) / 100,
       observacao: observacao.trim().slice(0, 300),
@@ -494,80 +484,39 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
             </div>
           </div>
 
-          {/* Lista pré-carregada de clientes da planilha */}
-          {availableRouteClients.length > 0 && (
-            <div className="bg-stone-50 border border-neutral-200 rounded-xl p-3">
-              <label
-                htmlFor="lista-clientes-rota"
-                className="flex items-center gap-1.5 text-xs font-semibold text-neutral-700 mb-1.5"
-              >
-                <Users className="w-3.5 h-3.5 text-[#b58938]" />
-                <span>
-                  Clientes lançados na planilha ({availableRouteClients.length})
-                </span>
-              </label>
-              <select
-                id="lista-clientes-rota"
-                defaultValue=""
-                disabled={dateLock.locked || isSubmitting}
-                onChange={(e) => {
-                  handleSelectRouteClient(e.target.value);
-                  e.target.value = '';
-                }}
-                className="w-full min-h-[44px] px-3 rounded-lg border border-neutral-300 bg-white text-sm text-neutral-900 focus:outline-none focus:ring-2 focus:ring-[#b58938] disabled:opacity-60"
-              >
-                <option value="" disabled>
-                  Toque para preencher cliente e código...
-                </option>
-                {availableRouteClients.map((c) => {
-                  const isPaid = paidClientNamesToday.has(
-                    normalizeName(c.nomeCliente)
-                  );
-                  return (
-                    <option key={c.id} value={c.id}>
-                      {c.codigoCliente ? `[${c.codigoCliente}] ` : ''}
-                      {c.nomeCliente}
-                      {isPaid ? ' ✓ (Já lançado)' : ''}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-          )}
-
-          {/* Identificação obrigatória do cliente titular (gera o código automaticamente) */}
+          {/* Identificação obrigatória do cliente titular (filtro dinâmico a partir de 2 caracteres) */}
           <div>
             <label
               htmlFor="cliente-nome"
-              className="block text-xs font-semibold text-neutral-700 mb-1.5"
+              className="block text-xs font-bold text-neutral-900 mb-1.5"
             >
               Cliente Titular (Quem deve dar baixa no título){' '}
               <span className="text-red-600">*</span>
             </label>
-            <input
+            <ClientAutocompleteInput
               id="cliente-nome"
-              type="text"
-              maxLength={120}
-              list="clientes-sugestoes"
               value={nomeCliente}
+              onChange={handleNomeClienteChange}
+              onSelectClient={handleSelectAutocompleteClient}
+              routeClients={routeClients}
+              entries={entries}
+              activeDate={dataRota}
               disabled={dateLock.locked || isSubmitting}
-              onChange={(e) => handleNomeClienteChange(e.target.value)}
-              placeholder="Digite o nome da cliente para gerar/buscar o código"
               required
-              className="w-full min-h-[48px] px-3.5 rounded-xl border border-neutral-300 bg-white text-neutral-900 text-base placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-[#b58938] focus:border-[#b58938] disabled:bg-neutral-100"
+              placeholder="Digite 2+ letras ou o código do cliente..."
             />
-            <datalist id="clientes-sugestoes">
-              {autocompleteNames.map((name) => (
-                <option key={name} value={name} />
-              ))}
-            </datalist>
+            {availableRouteClients.length > 0 && (
+              <p className="mt-1 text-[11px] text-neutral-500">
+                {availableRouteClients.length} clientes na rota — as sugestões aparecem ao digitar.
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3.5">
             <div>
               <label
                 htmlFor="cliente-codigo"
-                className="block text-xs font-semibold text-neutral-700 mb-1.5"
+                className="block text-xs font-bold text-neutral-900 mb-1.5"
               >
                 Código do Cliente
               </label>
@@ -596,26 +545,47 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
             <div>
               <label
                 htmlFor="cliente-duplicata"
-                className="block text-xs font-semibold text-neutral-700 mb-1.5"
+                className="block text-xs font-bold text-neutral-900 mb-1.5"
               >
-                Duplicata
+                Duplicata{' '}
+                {tipoRecebimento === 'Nota já Vendida' && !avaria ? (
+                  <span className="text-red-600">*</span>
+                ) : (
+                  <span className="text-neutral-400 font-normal">
+                    (opcional)
+                  </span>
+                )}
               </label>
               <input
                 id="cliente-duplicata"
                 type="text"
                 maxLength={32}
                 value={duplicata}
+                required={tipoRecebimento === 'Nota já Vendida' && !avaria}
                 disabled={dateLock.locked || isSubmitting}
                 onChange={(e) => setDuplicata(e.target.value)}
-                placeholder="Ex: 01/02"
-                className="w-full min-h-[48px] px-3.5 rounded-xl border border-neutral-300 bg-white text-neutral-900 text-base font-mono-tabular placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-[#b58938] focus:border-[#b58938] disabled:bg-neutral-100"
+                placeholder={
+                  tipoRecebimento === 'Nota já Vendida' && !avaria
+                    ? 'Obrigatória (ex: 01/02)'
+                    : 'Ex: 01/02'
+                }
+                className={`w-full min-h-[48px] px-3.5 rounded-xl border bg-white text-neutral-900 text-base font-mono-tabular placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-[#b58938] focus:border-[#b58938] disabled:bg-neutral-100 ${
+                  tipoRecebimento === 'Nota já Vendida' && !avaria && !duplicata.trim()
+                    ? 'border-amber-400'
+                    : 'border-neutral-300'
+                }`}
               />
+              {tipoRecebimento === 'Nota já Vendida' && !avaria && (
+                <p className="mt-1 text-[11px] font-medium text-amber-800">
+                  Obrigatória para nota já faturada.
+                </p>
+              )}
             </div>
           </div>
 
           {/* Tipo de Recebimento (Obrigatório) */}
           <div>
-            <span className="block text-xs font-semibold text-neutral-700 mb-1.5">
+            <span className="block text-xs font-bold uppercase tracking-wide text-neutral-900 mb-1.5">
               Tipo de Recebimento <span className="text-red-600">*</span>
             </span>
             <div className="grid grid-cols-2 gap-2.5">
@@ -627,13 +597,22 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
                     type="button"
                     disabled={dateLock.locked || isSubmitting}
                     onClick={() => setTipoRecebimento(origin)}
-                    className={`min-h-[48px] px-3 rounded-xl border text-xs sm:text-sm font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                    className={`min-h-[50px] px-3 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition-colors cursor-pointer flex flex-col items-center justify-center leading-tight disabled:opacity-50 ${
                       active
                         ? 'bg-neutral-950 border-neutral-950 text-white'
                         : 'bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-50'
                     }`}
                   >
-                    {origin}
+                    <span>{origin}</span>
+                    <span
+                      className={`text-[10px] font-normal mt-0.5 ${
+                        active ? 'text-amber-300' : 'text-neutral-500'
+                      }`}
+                    >
+                      {origin === 'Nota já Vendida'
+                        ? 'Já faturada (exige duplicata)'
+                        : 'Venda realizada na rota'}
+                    </span>
                   </button>
                 );
               })}
@@ -642,7 +621,7 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
 
           {/* Situação: Quitando Tudo ou Haver (Obrigatório) */}
           <div>
-            <span className="block text-xs font-semibold text-neutral-700 mb-1.5">
+            <span className="block text-xs font-bold uppercase tracking-wide text-neutral-900 mb-1.5">
               Situação do Título <span className="text-red-600">*</span>
             </span>
             <div className="grid grid-cols-2 gap-2.5">
@@ -675,6 +654,40 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Campo de Avaria (títulos que não serão faturados) */}
+          <div className="bg-stone-50 border border-neutral-200 rounded-xl p-3.5 space-y-2">
+            <span className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-neutral-900">
+              <AlertTriangle className="w-4 h-4 text-rose-600" />
+              <span>Avaria (Título que não será faturado)?</span>
+            </span>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={dateLock.locked || isSubmitting}
+                onClick={() => setAvaria(false)}
+                className={`min-h-[42px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  !avaria
+                    ? 'bg-neutral-900 border-neutral-900 text-white'
+                    : 'bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-50'
+                }`}
+              >
+                Não (Normal)
+              </button>
+              <button
+                type="button"
+                disabled={dateLock.locked || isSubmitting}
+                onClick={() => setAvaria(true)}
+                className={`min-h-[42px] px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  avaria
+                    ? 'bg-rose-700 border-rose-700 text-white'
+                    : 'bg-white border-neutral-300 text-neutral-700 hover:bg-neutral-50'
+                }`}
+              >
+                Sim — Avaria (Não faturar)
+              </button>
             </div>
           </div>
 
@@ -899,8 +912,8 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
                           </span>
                           {item.nomeCliente}
                         </p>
-                        <p className="text-xs text-neutral-600 tabular-nums">
-                          {item.tipoRecebimento} ·{' '}
+                        <p className="text-xs text-neutral-600 tabular-nums flex flex-wrap items-center gap-1.5">
+                          <span>{item.tipoRecebimento} ·</span>
                           <span
                             className={
                               item.situacaoTitulo === 'Quitando Tudo'
@@ -910,6 +923,11 @@ export const ConsultoraView: React.FC<ConsultoraViewProps> = ({
                           >
                             {item.situacaoTitulo}
                           </span>
+                          {item.avaria && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-bold uppercase">
+                              Avaria (Não faturado)
+                            </span>
+                          )}
                         </p>
                         <p className="text-xs text-neutral-500 tabular-nums flex items-center gap-1.5">
                           <span>

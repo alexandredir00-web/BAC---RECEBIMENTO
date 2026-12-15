@@ -103,6 +103,11 @@ function sanitizeEntry(raw: Partial<RouteEntry>, idx: number): RouteEntry {
     cliente?: string;
     observacoes?: string;
   };
+  const rawObs = String(raw?.observacao ?? legacyRaw?.observacoes ?? '');
+  const hasAvariaTag = /^\[AVARIA\]\s*/i.test(rawObs);
+  const isAvaria = Boolean(raw?.avaria) || hasAvariaTag;
+  const cleanObs = hasAvariaTag ? rawObs.replace(/^\[AVARIA\]\s*/i, '') : rawObs;
+
   return {
     id: String(raw?.id || `ent-${idx}`),
     dataRota: String(raw?.dataRota || legacyRaw?.data || getTodayISO()),
@@ -120,10 +125,11 @@ function sanitizeEntry(raw: Partial<RouteEntry>, idx: number): RouteEntry {
         : 'Nota já Vendida',
     situacaoTitulo:
       raw?.situacaoTitulo === 'Haver' ? 'Haver' : 'Quitando Tudo',
+    avaria: isAvaria,
     formaPagamento: (raw?.formaPagamento ||
       'Dinheiro') as RouteEntry['formaPagamento'],
     valor: Number(raw?.valor) || 0,
-    observacao: String(raw?.observacao ?? legacyRaw?.observacoes ?? ''),
+    observacao: cleanObs,
     createdByUid: raw?.createdByUid ? String(raw.createdByUid) : undefined,
     criadoEm: String(raw?.criadoEm || new Date().toISOString()),
     hasPendingWrites: Boolean(raw?.hasPendingWrites),
@@ -507,11 +513,18 @@ export function App() {
 
     if (!isConnectedMode || !scriptUrl) return;
 
+    const remoteObs = payload.avaria
+      ? payload.observacao
+        ? `[AVARIA] ${payload.observacao}`
+        : '[AVARIA]'
+      : payload.observacao;
+
     const op: PendingOperation = {
       opId: generateOpId(),
       action: 'addEntry',
       entry: {
         ...payload,
+        observacao: remoteObs,
         id: newEntry.id,
         criadoEm: newEntry.criadoEm,
       },

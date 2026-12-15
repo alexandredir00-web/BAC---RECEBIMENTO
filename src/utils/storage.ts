@@ -3,6 +3,7 @@ import {
   NewRouteEntryPayload,
   RouteClientItem,
   RouteEntry,
+  SavedReportRecord,
   SimilarEntryMatch,
 } from '../types';
 
@@ -14,6 +15,17 @@ export function getTodayISO(): string {
   const year = now.getFullYear();
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function addDaysISO(isoDate: string, deltaDays: number): string {
+  if (!isoDate) return getTodayISO();
+  const parts = isoDate.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate;
+  const dt = new Date(parts[0], parts[1] - 1, parts[2] + deltaDays);
+  const year = dt.getFullYear();
+  const month = String(dt.getMonth() + 1).padStart(2, '0');
+  const day = String(dt.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 }
 
@@ -242,4 +254,48 @@ export function saveConsultoraName(name: string): void {
   } catch {
     // Ignore storage errors
   }
+}
+
+const SAVED_REPORTS_KEY = 'idnari_jmf_saved_reports_v1';
+
+export function loadSavedReports(): SavedReportRecord[] {
+  try {
+    const raw = localStorage.getItem(SAVED_REPORTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (r): r is SavedReportRecord =>
+        Boolean(r && typeof r.id === 'string' && typeof r.date1 === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function upsertSavedReport(
+  report: SavedReportRecord
+): SavedReportRecord[] {
+  const existing = loadSavedReports();
+  const key = `${report.date1}|${report.date2}|${normalizeName(report.consultora)}`;
+  const filtered = existing.filter(
+    (r) => `${r.date1}|${r.date2}|${normalizeName(r.consultora)}` !== key
+  );
+  const next = [report, ...filtered].slice(0, 120);
+  try {
+    localStorage.setItem(SAVED_REPORTS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+export function deleteSavedReport(id: string): SavedReportRecord[] {
+  const next = loadSavedReports().filter((r) => r.id !== id);
+  try {
+    localStorage.setItem(SAVED_REPORTS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
 }

@@ -18,21 +18,41 @@ import {
 interface A4ReportSheetProps {
   entries: RouteEntry[];
   selectedDate: string;
+  reportDates?: string[];
   selectedConsultora: string; // 'Todas' or specific name
   onDeleteEntry?: (id: string) => void;
   showDeleteControls?: boolean;
   isDayLocked?: boolean;
 }
 
+function formatShortDayMonth(isoDate: string): string {
+  if (!isoDate) return '--/--';
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}`;
+}
+
 export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
   entries,
   selectedDate,
+  reportDates,
   selectedConsultora,
   onDeleteEntry,
   showDeleteControls = true,
   isDayLocked = false,
 }) => {
   const canDelete = showDeleteControls && !isDayLocked;
+  const activeDates = useMemo(() => {
+    const base =
+      reportDates && reportDates.length > 0 ? reportDates : [selectedDate];
+    return Array.from(new Set(base.filter(Boolean))).sort();
+  }, [reportDates, selectedDate]);
+
+  const isTwoDayReport = activeDates.length > 1;
+
+  // Adaptive density so 2-day reports always fit cleanly on 1 single A4 page
+  const density: 'normal' | 'compact' | 'ultra' =
+    entries.length > 26 ? 'ultra' : entries.length > 15 ? 'compact' : 'normal';
 
   const consultoraDisplay = useMemo(() => {
     if (selectedConsultora !== 'Todas') {
@@ -82,6 +102,14 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
       Haver: { count: 0, total: 0 },
     };
 
+    const dayMap = new Map<string, { count: number; total: number }>();
+    for (const d of activeDates) {
+      dayMap.set(d, { count: 0, total: 0 });
+    }
+
+    let avariaCount = 0;
+    let avariaTotal = 0;
+
     for (const entry of entries) {
       const bucket = map[entry.formaPagamento];
       if (bucket) {
@@ -99,6 +127,17 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
       if (statusBucket) {
         statusBucket.count += 1;
         statusBucket.total += entry.valor;
+      }
+
+      const dayBucket = dayMap.get(entry.dataRota);
+      if (dayBucket) {
+        dayBucket.count += 1;
+        dayBucket.total += entry.valor;
+      }
+
+      if (entry.avaria) {
+        avariaCount += 1;
+        avariaTotal += entry.valor;
       }
     }
 
@@ -121,15 +160,23 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
         count: statusMap[status].count,
         total: statusMap[status].total,
       })),
+      dayRows: activeDates.map((d) => ({
+        date: d,
+        count: dayMap.get(d)?.count || 0,
+        total: dayMap.get(d)?.total || 0,
+      })),
+      avariaCount,
+      avariaTotal,
       totalCount,
       totalAmount,
     };
-  }, [entries]);
+  }, [entries, activeDates]);
 
   const observations = useMemo(() => {
     return entries
       .filter(
         (e) =>
+          Boolean(e.avaria) ||
           (e.observacao && e.observacao.trim().length > 0) ||
           (e.pagoPorTerceiro && e.nomePagador.trim().length > 0)
       )
@@ -137,98 +184,122 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
         id: e.id,
         cliente: e.nomeCliente,
         codigo: e.codigoCliente,
+        avaria: Boolean(e.avaria),
         terceiro: e.pagoPorTerceiro ? e.nomePagador.trim() : '',
         texto: e.observacao.trim(),
       }));
   }, [entries]);
 
+  const cellPad =
+    density === 'ultra'
+      ? 'px-1 py-[2px]'
+      : density === 'compact'
+        ? 'px-1.5 py-[3px]'
+        : 'px-1.5 py-1';
+  const tableText =
+    density === 'ultra'
+      ? 'text-[8.8px] leading-tight'
+      : density === 'compact'
+        ? 'text-[9.5px] leading-tight'
+        : 'text-[10px] leading-snug';
+  const blockGap = density === 'normal' ? 'mb-2.5' : 'mb-1.5';
+
   return (
     <article
-      className="a4-sheet text-black"
+      className="a4-sheet a4-single-page text-black"
       aria-label="Folha A4 de Prestação de Contas"
     >
       {/* Cabeçalho da Folha A4 */}
-      <header className="border border-black px-4 py-2.5 mb-3 grid grid-cols-[1fr_auto_1fr] items-center gap-3">
-        {/* Esquerda: IDNARI cosméticos */}
+      <header
+        className={`border-2 border-black px-3.5 ${
+          density === 'normal' ? 'py-2' : 'py-1.5'
+        } ${blockGap} grid grid-cols-[1fr_auto_1fr] items-center gap-3`}
+      >
         <div className="text-left leading-none">
-          <div className="font-brand-serif text-2xl font-bold tracking-wide text-black">
+          <div className="font-brand-serif text-xl font-bold tracking-wide text-black">
             IDNARI
           </div>
-          <div className="text-[10px] font-semibold tracking-[0.24em] uppercase text-[#b58938] mt-0.5">
+          <div className="text-[9.5px] font-bold tracking-[0.22em] uppercase text-[#b58938] mt-0.5">
             cosméticos
           </div>
         </div>
 
-        {/* Centro: Título Corporativo + Data + Consultora */}
-        <div className="text-center px-3 border-x border-neutral-300">
-          <h1 className="text-xs font-bold uppercase tracking-wide text-black">
+        <div className="text-center px-3 border-x border-neutral-400">
+          <h1 className="text-xs font-extrabold uppercase tracking-wide text-black">
             Idnari Cosméticos / JMF Cosméticos
           </h1>
-          <div className="mt-1 text-[11px] text-neutral-800 font-medium">
-            <span>Data da Rota: </span>
-            <span className="font-mono-tabular font-bold text-black">
-              {formatDateBR(selectedDate)}
+          <div className="mt-0.5 text-[10.5px] text-neutral-900 font-semibold">
+            <span>{isTwoDayReport ? 'Período (2 Dias): ' : 'Data da Rota: '}</span>
+            <span className="font-mono-tabular font-extrabold text-black">
+              {activeDates.map(formatDateBR).join(' e ')}
             </span>
           </div>
-          <div className="mt-0.5 text-[11px] text-neutral-800">
-            <span>Consultor(a): </span>
-            <span className="font-bold text-black uppercase">
+          <div className="mt-0.5 text-[10.5px] text-neutral-900">
+            <span className="font-semibold">Consultor(a): </span>
+            <span className="font-extrabold text-black uppercase">
               {consultoraDisplay}
             </span>
           </div>
           {isDayLocked && (
-            <div className="mt-0.5 text-[9.5px] font-bold uppercase tracking-wider text-neutral-900">
-              Relatório Diário Fechado / Encerrado
+            <div className="mt-0.5 text-[9px] font-extrabold uppercase tracking-wider text-neutral-900">
+              Relatório Fechado / Encerrado
             </div>
           )}
         </div>
 
-        {/* Direita: JMF COSMÉTICOS */}
         <div className="text-right leading-none">
-          <div className="text-xl font-extrabold tracking-tight text-black">
+          <div className="text-lg font-extrabold tracking-tight text-black">
             JMF
           </div>
-          <div className="text-[10px] font-semibold tracking-[0.2em] uppercase text-neutral-600 mt-0.5">
+          <div className="text-[9.5px] font-bold tracking-[0.18em] uppercase text-neutral-700 mt-0.5">
             COSMÉTICOS
           </div>
         </div>
       </header>
 
       {/* Bloco 1: RELATÓRIO DE RECEBIMENTO DE CLIENTES */}
-      <section className="mb-3">
-        <div className="bg-[#e5e7eb] border border-b-0 border-black px-3 py-1">
-          <h2 className="text-[11px] font-bold uppercase tracking-wider text-black text-center">
+      <section className={blockGap}>
+        <div className="bg-neutral-900 text-white border-2 border-b-0 border-black px-3 py-1">
+          <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-center">
             RELATÓRIO DE RECEBIMENTO DE CLIENTES
+            {isTwoDayReport ? ' — FECHAMENTO DE 2 DIAS' : ''}
           </h2>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse border border-black text-[10.5px]">
+          <table
+            className={`w-full border-collapse border-2 border-black ${tableText}`}
+          >
             <thead>
-              <tr className="bg-neutral-100 text-black font-bold uppercase text-[9.5px]">
-                <th className="border border-black px-1.5 py-1.5 text-center w-[52px]">
-                  CÓDIGO
+              <tr className="bg-neutral-200 text-black font-extrabold uppercase text-[9px]">
+                {isTwoDayReport && (
+                  <th className="border border-black px-1 py-1 text-center w-[42px]">
+                    DATA
+                  </th>
+                )}
+                <th className="border border-black px-1 py-1 text-center w-[46px]">
+                  CÓD.
                 </th>
-                <th className="border border-black px-1.5 py-1.5 text-center w-[58px]">
-                  DUPLICATA
+                <th className="border border-black px-1 py-1 text-center w-[52px]">
+                  DUP.
                 </th>
-                <th className="border border-black px-2 py-1.5 text-left">
+                <th className="border border-black px-1.5 py-1 text-left">
                   CLIENTE (BAIXA DO TÍTULO)
                 </th>
-                <th className="border border-black px-1.5 py-1.5 text-left w-[118px]">
+                <th className="border border-black px-1.5 py-1 text-left w-[124px]">
                   TIPO / SITUAÇÃO
                 </th>
-                <th className="border border-black px-1.5 py-1.5 text-right w-[78px]">
+                <th className="border border-black px-1.5 py-1 text-right w-[72px]">
                   DINHEIRO
                 </th>
-                <th className="border border-black px-1.5 py-1.5 text-right w-[82px]">
+                <th className="border border-black px-1.5 py-1 text-right w-[74px]">
                   PIX / BANCO
                 </th>
-                <th className="border border-black px-1.5 py-1.5 text-right w-[94px]">
+                <th className="border border-black px-1.5 py-1 text-right w-[82px]">
                   CARTÃO
                 </th>
                 {canDelete && (
-                  <th className="no-print border border-black px-1 py-1.5 text-center w-[38px]">
+                  <th className="no-print border border-black px-1 py-1 text-center w-[34px]">
                     AÇÃO
                   </th>
                 )}
@@ -238,10 +309,12 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
               {entries.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={canDelete ? 8 : 7}
-                    className="border border-black px-3 py-5 text-center text-neutral-500 italic"
+                    colSpan={
+                      (isTwoDayReport ? 8 : 7) + (canDelete ? 1 : 0)
+                    }
+                    className="border border-black px-3 py-4 text-center text-neutral-500 italic"
                   >
-                    Nenhum lançamento encontrado para esta data e filtro.
+                    Nenhum lançamento encontrado para este período e filtro.
                   </td>
                 </tr>
               ) : (
@@ -254,31 +327,48 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
 
                   return (
                     <tr key={entry.id} className="hover:bg-neutral-50/70">
-                      <td className="border border-black px-1.5 py-1.5 text-center font-mono-tabular align-top">
+                      {isTwoDayReport && (
+                        <td
+                          className={`border border-black ${cellPad} text-center font-mono-tabular font-semibold align-top`}
+                        >
+                          {formatShortDayMonth(entry.dataRota)}
+                        </td>
+                      )}
+                      <td
+                        className={`border border-black ${cellPad} text-center font-mono-tabular align-top`}
+                      >
                         {entry.codigoCliente || '—'}
                       </td>
-                      <td className="border border-black px-1.5 py-1.5 text-center font-mono-tabular align-top">
+                      <td
+                        className={`border border-black ${cellPad} text-center font-mono-tabular align-top`}
+                      >
                         {entry.duplicata || '—'}
                       </td>
-                      <td className="border border-black px-2 py-1.5 text-left align-top">
-                        <div className="font-semibold text-black leading-tight">
+                      <td
+                        className={`border border-black ${cellPad} text-left align-top`}
+                      >
+                        <div className="font-bold text-black leading-tight">
                           {entry.nomeCliente}
                         </div>
                         {entry.pagoPorTerceiro && entry.nomePagador && (
-                          <div className="text-[9.5px] text-neutral-700 mt-0.5 leading-tight">
-                            <span className="font-semibold">Pago por (3º):</span>{' '}
+                          <div className="text-[8.8px] text-neutral-700 leading-tight">
+                            <span className="font-bold">Pago por (3º):</span>{' '}
                             {entry.nomePagador}
                           </div>
                         )}
                       </td>
-                      <td className="border border-black px-1.5 py-1.5 text-left align-top leading-tight">
-                        <div className="text-[9.5px] text-neutral-800">
-                          {entry.tipoRecebimento}
+                      <td
+                        className={`border border-black ${cellPad} text-left align-top leading-tight`}
+                      >
+                        <div className="text-[8.8px] text-neutral-900 font-medium">
+                          {entry.tipoRecebimento === 'Nota já Vendida'
+                            ? 'Nota Vendida (Fat.)'
+                            : 'Venda do Dia'}
                         </div>
                         <div
-                          className={`text-[9.5px] font-bold mt-0.5 ${
+                          className={`text-[8.8px] font-extrabold ${
                             entry.situacaoTitulo === 'Haver'
-                              ? 'text-amber-800'
+                              ? 'text-amber-900'
                               : 'text-emerald-900'
                           }`}
                         >
@@ -286,14 +376,25 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
                             ? 'HAVER (Parcial)'
                             : 'QUITANDO TUDO'}
                         </div>
+                        {entry.avaria && (
+                          <div className="text-[8.5px] font-extrabold uppercase text-rose-800">
+                            AVARIA (NÃO FAT.)
+                          </div>
+                        )}
                       </td>
-                      <td className="border border-black px-1.5 py-1.5 text-right font-mono-tabular align-top">
+                      <td
+                        className={`border border-black ${cellPad} text-right font-mono-tabular align-top`}
+                      >
                         {isDinheiro ? formatBRL(entry.valor) : ''}
                       </td>
-                      <td className="border border-black px-1.5 py-1.5 text-right font-mono-tabular align-top">
+                      <td
+                        className={`border border-black ${cellPad} text-right font-mono-tabular align-top`}
+                      >
                         {isPix ? formatBRL(entry.valor) : ''}
                       </td>
-                      <td className="border border-black px-1.5 py-1.5 text-right font-mono-tabular align-top">
+                      <td
+                        className={`border border-black ${cellPad} text-right font-mono-tabular align-top`}
+                      >
                         {isDebito
                           ? `${formatBRL(entry.valor)} (D)`
                           : isCredito
@@ -301,15 +402,15 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
                             : ''}
                       </td>
                       {canDelete && (
-                        <td className="no-print border border-black px-1 py-1 text-center align-top">
+                        <td className="no-print border border-black px-1 py-0.5 text-center align-top">
                           <button
                             type="button"
                             onClick={() => onDeleteEntry?.(entry.id)}
                             title="Excluir lançamento"
                             aria-label={`Excluir lançamento de ${entry.nomeCliente}`}
-                            className="inline-flex items-center justify-center w-6 h-6 rounded text-neutral-500 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
+                            className="inline-flex items-center justify-center w-5 h-5 rounded text-neutral-500 hover:text-red-700 hover:bg-red-50 transition-colors cursor-pointer"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
+                            <Trash2 className="w-3 h-3" />
                           </button>
                         </td>
                       )}
@@ -322,25 +423,27 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
         </div>
       </section>
 
-      {/* Bloco 2: RELATÓRIO DIÁRIO – RECEBIMENTO CONSOLIDADO */}
-      <section className="mb-3 space-y-2">
+      {/* Bloco 2: RELATÓRIO CONSOLIDADO */}
+      <section className={`${blockGap} space-y-1.5`}>
         <div>
-          <div className="bg-[#1f4e78] text-white border border-b-0 border-black px-3 py-1">
-            <h2 className="text-[11px] font-bold uppercase tracking-wider text-center">
-              RELATÓRIO DIÁRIO – RECEBIMENTO CONSOLIDADO
+          <div className="bg-[#1f4e78] text-white border-2 border-b-0 border-black px-3 py-1">
+            <h2 className="text-[11px] font-extrabold uppercase tracking-wider text-center">
+              {isTwoDayReport
+                ? 'RESUMO CONSOLIDADO DOS 2 DIAS'
+                : 'RELATÓRIO DIÁRIO – RECEBIMENTO CONSOLIDADO'}
             </h2>
           </div>
 
-          <table className="w-full border-collapse border border-black text-[10.5px]">
+          <table className="w-full border-collapse border-2 border-black text-[9.5px]">
             <thead>
-              <tr className="bg-neutral-100 text-black font-bold uppercase text-[9.5px]">
-                <th className="border border-black px-3 py-1 text-left">
+              <tr className="bg-neutral-200 text-black font-extrabold uppercase text-[9px]">
+                <th className="border border-black px-2.5 py-0.5 text-left">
                   FORMA DE PAGAMENTO
                 </th>
-                <th className="border border-black px-3 py-1 text-center w-[80px]">
+                <th className="border border-black px-2.5 py-0.5 text-center w-[70px]">
                   QTD.
                 </th>
-                <th className="border border-black px-3 py-1 text-right w-[140px]">
+                <th className="border border-black px-2.5 py-0.5 text-right w-[130px]">
                   VALOR (R$)
                 </th>
               </tr>
@@ -348,25 +451,25 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
             <tbody>
               {consolidated.rows.map((row) => (
                 <tr key={row.method}>
-                  <td className="border border-black px-3 py-1 font-medium text-black">
+                  <td className="border border-black px-2.5 py-0.5 font-semibold text-black">
                     {row.method}
                   </td>
-                  <td className="border border-black px-3 py-1 text-center font-mono-tabular">
+                  <td className="border border-black px-2.5 py-0.5 text-center font-mono-tabular">
                     {row.count}
                   </td>
-                  <td className="border border-black px-3 py-1 text-right font-mono-tabular">
+                  <td className="border border-black px-2.5 py-0.5 text-right font-mono-tabular">
                     {formatBRL(row.total)}
                   </td>
                 </tr>
               ))}
-              <tr className="bg-[#f3f4f6] font-bold text-black">
-                <td className="border border-black px-3 py-1.5 uppercase tracking-wide">
+              <tr className="bg-neutral-200 font-extrabold text-black">
+                <td className="border border-black px-2.5 py-1 uppercase tracking-wide">
                   TOTAL GERAL
                 </td>
-                <td className="border border-black px-3 py-1.5 text-center font-mono-tabular">
+                <td className="border border-black px-2.5 py-1 text-center font-mono-tabular">
                   {consolidated.totalCount}
                 </td>
-                <td className="border border-black px-3 py-1.5 text-right font-mono-tabular text-[11.5px]">
+                <td className="border border-black px-2.5 py-1 text-right font-mono-tabular text-[10.5px]">
                   {formatBRL(consolidated.totalAmount)}
                 </td>
               </tr>
@@ -374,18 +477,22 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
           </table>
         </div>
 
-        {/* Quebra por Tipo de Recebimento & Situação do Título */}
-        <div className="grid grid-cols-2 gap-2.5">
-          <table className="w-full border-collapse border border-black text-[10px]">
+        {/* Quebra por Origem, Situação e Resumo por Dia / Avarias */}
+        <div
+          className={`grid gap-2 ${
+            isTwoDayReport ? 'grid-cols-3' : 'grid-cols-2'
+          }`}
+        >
+          <table className="w-full border-collapse border border-black text-[9px]">
             <thead>
-              <tr className="bg-neutral-100 font-bold uppercase text-[9px]">
-                <th className="border border-black px-2 py-1 text-left">
-                  POR ORIGEM DO RECEBIMENTO
+              <tr className="bg-neutral-200 font-extrabold uppercase text-[8.5px]">
+                <th className="border border-black px-1.5 py-0.5 text-left">
+                  POR ORIGEM
                 </th>
-                <th className="border border-black px-2 py-1 text-center w-[42px]">
+                <th className="border border-black px-1.5 py-0.5 text-center w-[32px]">
                   QTD
                 </th>
-                <th className="border border-black px-2 py-1 text-right w-[88px]">
+                <th className="border border-black px-1.5 py-0.5 text-right w-[74px]">
                   VALOR
                 </th>
               </tr>
@@ -393,13 +500,15 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
             <tbody>
               {consolidated.originRows.map((row) => (
                 <tr key={row.origin}>
-                  <td className="border border-black px-2 py-1 font-medium">
-                    {row.origin}
+                  <td className="border border-black px-1.5 py-0.5 font-semibold">
+                    {row.origin === 'Nota já Vendida'
+                      ? 'Nota Vendida (Fat.)'
+                      : 'Venda no Dia'}
                   </td>
-                  <td className="border border-black px-2 py-1 text-center font-mono-tabular">
+                  <td className="border border-black px-1.5 py-0.5 text-center font-mono-tabular">
                     {row.count}
                   </td>
-                  <td className="border border-black px-2 py-1 text-right font-mono-tabular">
+                  <td className="border border-black px-1.5 py-0.5 text-right font-mono-tabular">
                     {formatBRL(row.total)}
                   </td>
                 </tr>
@@ -407,16 +516,16 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
             </tbody>
           </table>
 
-          <table className="w-full border-collapse border border-black text-[10px]">
+          <table className="w-full border-collapse border border-black text-[9px]">
             <thead>
-              <tr className="bg-neutral-100 font-bold uppercase text-[9px]">
-                <th className="border border-black px-2 py-1 text-left">
-                  POR SITUAÇÃO DO TÍTULO
+              <tr className="bg-neutral-200 font-extrabold uppercase text-[8.5px]">
+                <th className="border border-black px-1.5 py-0.5 text-left">
+                  SITUAÇÃO / AVARIA
                 </th>
-                <th className="border border-black px-2 py-1 text-center w-[42px]">
+                <th className="border border-black px-1.5 py-0.5 text-center w-[32px]">
                   QTD
                 </th>
-                <th className="border border-black px-2 py-1 text-right w-[88px]">
+                <th className="border border-black px-1.5 py-0.5 text-right w-[74px]">
                   VALOR
                 </th>
               </tr>
@@ -424,80 +533,140 @@ export const A4ReportSheet: React.FC<A4ReportSheetProps> = ({
             <tbody>
               {consolidated.statusRows.map((row) => (
                 <tr key={row.status}>
-                  <td className="border border-black px-2 py-1 font-medium">
-                    {row.status === 'Haver'
-                      ? 'Haver (Parcial)'
-                      : 'Quitando Tudo'}
+                  <td className="border border-black px-1.5 py-0.5 font-semibold">
+                    {row.status === 'Haver' ? 'Haver (Parcial)' : 'Quitando Tudo'}
                   </td>
-                  <td className="border border-black px-2 py-1 text-center font-mono-tabular">
+                  <td className="border border-black px-1.5 py-0.5 text-center font-mono-tabular">
                     {row.count}
                   </td>
-                  <td className="border border-black px-2 py-1 text-right font-mono-tabular">
+                  <td className="border border-black px-1.5 py-0.5 text-right font-mono-tabular">
                     {formatBRL(row.total)}
                   </td>
                 </tr>
               ))}
+              {consolidated.avariaCount > 0 && (
+                <tr className="bg-rose-50 font-bold text-rose-900">
+                  <td className="border border-black px-1.5 py-0.5">
+                    Avaria (Não fat.)
+                  </td>
+                  <td className="border border-black px-1.5 py-0.5 text-center font-mono-tabular">
+                    {consolidated.avariaCount}
+                  </td>
+                  <td className="border border-black px-1.5 py-0.5 text-right font-mono-tabular">
+                    {formatBRL(consolidated.avariaTotal)}
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
+
+          {isTwoDayReport && (
+            <table className="w-full border-collapse border border-black text-[9px]">
+              <thead>
+                <tr className="bg-neutral-200 font-extrabold uppercase text-[8.5px]">
+                  <th className="border border-black px-1.5 py-0.5 text-left">
+                    POR DIA DA ROTA
+                  </th>
+                  <th className="border border-black px-1.5 py-0.5 text-center w-[32px]">
+                    QTD
+                  </th>
+                  <th className="border border-black px-1.5 py-0.5 text-right w-[74px]">
+                    VALOR
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {consolidated.dayRows.map((row) => (
+                  <tr key={row.date}>
+                    <td className="border border-black px-1.5 py-0.5 font-mono-tabular font-semibold">
+                      {formatDateBR(row.date)}
+                    </td>
+                    <td className="border border-black px-1.5 py-0.5 text-center font-mono-tabular">
+                      {row.count}
+                    </td>
+                    <td className="border border-black px-1.5 py-0.5 text-right font-mono-tabular">
+                      {formatBRL(row.total)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </section>
 
       {/* Bloco 3: Rodapé de Fechamento e Assinaturas (lado a lado) */}
-      <section className="grid grid-cols-2 gap-3 items-stretch">
-        {/* Caixa Esquerda: Observações */}
-        <div className="border border-black p-2.5 flex flex-col justify-between min-h-[96px]">
+      <section className="grid grid-cols-2 gap-2.5 items-stretch">
+        <div
+          className={`border-2 border-black p-2 flex flex-col justify-between ${
+            density === 'normal' ? 'min-h-[78px]' : 'min-h-[62px]'
+          }`}
+        >
           <div>
-            <h3 className="text-[10.5px] font-bold uppercase tracking-wide text-black border-b border-neutral-300 pb-1 mb-1.5">
-              Observações / Baixas de Terceiros:
+            <h3 className="text-[10px] font-extrabold uppercase tracking-wide text-black border-b-2 border-neutral-400 pb-0.5 mb-1">
+              OBSERVAÇÕES / AVARIAS / TERCEIROS:
             </h3>
             {observations.length === 0 ? (
-              <p className="text-[10px] text-neutral-500 italic">
-                Nenhuma observação registrada nos lançamentos deste dia.
+              <p className="text-[9px] text-neutral-500 italic">
+                Nenhuma observação ou avaria registrada neste período.
               </p>
             ) : (
-              <ul className="space-y-1 text-[10px] leading-snug text-black">
-                {observations.map((obs) => (
+              <ul className="space-y-0.5 text-[9px] leading-tight text-black">
+                {observations.slice(0, density === 'ultra' ? 6 : 10).map((obs) => (
                   <li key={obs.id}>
-                    <span className="font-semibold">
+                    <span className="font-bold">
                       {obs.codigo ? `[${obs.codigo}] ` : ''}
                       {obs.cliente}:
                     </span>{' '}
+                    {obs.avaria && (
+                      <span className="font-extrabold text-rose-900">
+                        [AVARIA - NÃO FATURAR]{' '}
+                      </span>
+                    )}
                     {obs.terceiro && (
-                      <span className="font-medium">
+                      <span className="font-semibold">
                         (Pago por {obs.terceiro}){obs.texto ? ' — ' : ''}
                       </span>
                     )}
                     {obs.texto && <span>{obs.texto}</span>}
                   </li>
                 ))}
+                {observations.length > (density === 'ultra' ? 6 : 10) && (
+                  <li className="italic text-neutral-600">
+                    + {observations.length - (density === 'ultra' ? 6 : 10)} observações adicionais
+                  </li>
+                )}
               </ul>
             )}
           </div>
         </div>
 
-        {/* Caixa Direita: Assinaturas */}
-        <div className="border border-black p-2.5 flex flex-col justify-between min-h-[96px]">
-          <h3 className="text-[10.5px] font-bold uppercase tracking-wide text-black border-b border-neutral-300 pb-1 mb-2">
-            Assinaturas:
+        <div
+          className={`border-2 border-black p-2 flex flex-col justify-between ${
+            density === 'normal' ? 'min-h-[78px]' : 'min-h-[62px]'
+          }`}
+        >
+          <h3 className="text-[10px] font-extrabold uppercase tracking-wide text-black border-b-2 border-neutral-400 pb-0.5 mb-1.5">
+            ASSINATURAS E CONFERÊNCIA:
           </h3>
-          <div className="space-y-3.5 text-[10.5px] text-black pt-1">
+          <div className="space-y-2.5 text-[9.5px] text-black pt-0.5">
             <div>
               <div className="flex items-end gap-1.5">
-                <span className="font-semibold shrink-0">Consultor(a):</span>
-                <span className="flex-1 border-b border-black inline-block min-h-[14px]" />
+                <span className="font-bold shrink-0">Consultor(a):</span>
+                <span className="flex-1 border-b border-black inline-block min-h-[12px]" />
               </div>
               {signatureConsultoraName && (
-                <div className="text-[9.5px] text-neutral-800 pl-[70px] mt-0.5 font-semibold uppercase">
+                <div className="text-[8.5px] text-neutral-800 pl-[62px] mt-0.5 font-bold uppercase">
                   {signatureConsultoraName}
                 </div>
               )}
             </div>
 
-            <div className="flex items-end gap-1.5 pt-0.5">
-              <span className="font-semibold shrink-0">
+            <div className="flex items-end gap-1.5">
+              <span className="font-bold shrink-0">
                 Resp. pelo Fechamento:
               </span>
-              <span className="flex-1 border-b border-black inline-block min-h-[14px]" />
+              <span className="flex-1 border-b border-black inline-block min-h-[12px]" />
             </div>
           </div>
         </div>
